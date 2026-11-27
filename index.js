@@ -1,0 +1,878 @@
+/**
+ * Replacement README: `read_image` with multi-source reads (local path or
+ * http(s) URL) and an optional prompt that answers through one independent
+ * one-shot model call instead of attaching image blocks to the session.
+ *
+ * The Host plugin registers a scoped `read_image` in every Agent scope so it
+ * shadows the built-in tool-fs definition for that Agent only. It imports no
+ * DSH package: every service access goes through `ctx.get(...)`.
+ */
+
+import { basename, extname } from 'node:path'
+import z from './vendor/schemastery.mjs'
+
+/** Cordis plugin name used by Loader diagnostics. */
+export const name = 'read-image-plus'
+
+/** Services required to register anything at all. */
+export const inject = ['tools']
+
+/**
+ * Settings form for the row config, resolved through the local shim that
+ * re-exports the harness copy of schemastery. `undefined` (shim found no copy)
+ * simply means the row keeps its file-based config and renders no form.
+ * `apply` still validates whatever arrives, because a patch or config file can
+ * bypass the form.
+ */
+export const Config = z === undefined ? undefined : z.object({
+  maxImages: z.number().default(8)
+    .description('单次调用最多读取的图片数量'),
+  maxUrlBytes: z.number().default(20 * 1024 * 1024)
+    .description('在线图片的响应字节上限，超过即中止下载'),
+  fetchTimeoutMs: z.number().default(30_000)
+    .description('单个在线图片请求的超时毫秒数'),
+  vqaProvider: z.string()
+    .description('prompt 模式使用的 provider；留空沿用当前模型路由'),
+  vqaModel: z.string()
+    .description('prompt 模式使用的 model；留空沿用当前模型路由'),
+  vqaMaxTokens: z.number().default(1024)
+    .description('prompt 回答的最大输出 token 数'),
+  vqaSystem: z.string()
+    .default('You answer questions about the provided image or images. '
+      + 'Base the answer only on what is visible in them, and be concise.')
+    .description('prompt 模式一次性调用的 system 提示词'),
+})
+
+/** Tool name that shadows the built-in definition. */
+const TOOL_NAME = 'read_image'
+
+/** Extension-declared media types; the attachment store re-validates the bytes. */
+const IMAGE_EXTENSIONS = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+}
+
+const SUPPORTED_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+const JPEG_SIGNATURE = [0xff, 0xd8, 0xff]
+
+/** Defaults; the Loader row config may override each field. */
+const DEFAULT_CONFIG = {
+  maxImages: 8,
+  maxUrlBytes: 20 * 1024 * 1024,
+  fetchTimeoutMs: 30_000,
+  vqaProvider: undefined,
+  vqaModel: undefined,
+  vqaMaxTokens: 1024,
+  vqaSystem: 'You answer questions about the provided image or images. '
+    + 'Base the answer only on what is visible in them, and be concise.',
+}
+
+/** Resolve the row config, rejecting values that would silently misbehave. */
+function resolveConfig(raw) {
+  const config = { ...DEFAULT_CONFIG, ...(raw !== null && typeof raw === 'object' ? raw : {}) }
+  // A Settings form can submit an empty string for an optional route field.
+  for (const key of ['vqaProvider', 'vqaModel']) {
+    if (typeof config[key] === 'string' && config[key].trim().length === 0) config[key] = undefined
+  }
+  for (const key of ['maxImages', 'maxUrlBytes', 'fetchTimeoutMs', 'vqaMaxTokens']) {
+    const value = config[key]
+    if (!Number.isInteger(value) || value < 1) {
+      throw new Error(`read-image-plus: config.${key} must be a positive integer`)
+    }
+  }
+  for (const key of ['vqaProvider', 'vqaModel', 'vqaSystem']) {
+    if (config[key] !== undefined && (typeof config[key] !== 'string' || config[key].trim().length === 0)) {
+      throw new Error(`read-image-plus: config.${key} must be a non-empty string when present`)
+    }
+  }
+  if ((config.vqaProvider === undefined) !== (config.vqaModel === undefined)) {
+    throw new Error('read-image-plus: config.vqaProvider and config.vqaModel must be set together')
+  }
+  return config
+}
+
+/** Whether a source string is an absolute http(s) URL. */
+function isRemoteSource(source) {
+  return /^https?:\/\//iu.test(source)
+}
+
+/** Declared media type for a path-like source, by extension. */
+function mediaTypeForPath(source) {
+  return IMAGE_EXTENSIONS[extname(source).toLowerCase()]
+}
+
+function matchesBytes(data, offset, expected) {
+  if (data.byteLength < offset + expected.length) return false
+  return expected.every((byte, index) => data[offset + index] === byte)
+}
+
+function matchesAscii(data, offset, value) {
+  if (data.byteLength < offset + value.length) return false
+  for (let index = 0; index < value.length; index += 1) {
+    if (data[offset + index] !== value.charCodeAt(index)) return false
+  }
+  return true
+}
+
+/** Identify a supported image from its file signature. */
+function sniffImageMediaType(data) {
+  if (matchesBytes(data, 0, PNG_SIGNATURE)) return 'image/png'
+  if (matchesBytes(data, 0, JPEG_SIGNATURE)) return 'image/jpeg'
+  if (matchesAscii(data, 0, 'GIF87a') || matchesAscii(data, 0, 'GIF89a')) return 'image/gif'
+  if (matchesAscii(data, 0, 'RIFF') && matchesAscii(data, 8, 'WEBP')) return 'image/webp'
+  return undefined
+}
+
+/** Refuse a media type the deployment does not accept, naming the source. */
+function assertDeploymentAccepts(attachments, mediaType, displaySource) {
+  if (!attachments.imageLimits.mediaTypes.includes(mediaType)) {
+    throw new Error(`cannot read "${displaySource}": ${mediaType} images are not accepted by this deployment`)
+  }
+}
+
+/** Structured image record declared by this tool's output schema. */
+function imageRecord(source, ref) {
+  return {
+    source,
+    attachmentId: ref.attachmentId,
+    mediaType: ref.mediaType,
+    bytes: ref.bytes,
+    width: ref.width,
+    height: ref.height,
+    ...ref.name === undefined ? {} : { name: ref.name },
+    ...ref.originalDimensions === undefined
+      ? {}
+      : { originalDimensions: { width: ref.originalDimensions.width, height: ref.originalDimensions.height } },
+  }
+}
+
+/** Rebuild the attachment reference an image block carries from a record. */
+function imageRefFromRecord(image) {
+  return {
+    attachmentId: image.attachmentId,
+    mediaType: image.mediaType,
+    bytes: image.bytes,
+    width: image.width,
+    height: image.height,
+    ...image.name === undefined ? {} : { name: image.name },
+    ...image.originalDimensions === undefined
+      ? {}
+      : { originalDimensions: { ...image.originalDimensions } },
+  }
+}
+
+/** Model-facing envelope beside one image block (built-in shape, per source). */
+function formatImageEnvelope(image) {
+  let scaled = ''
+  if (image.originalDimensions !== undefined) {
+    const x = (image.originalDimensions.width / image.width).toFixed(2)
+    const y = (image.originalDimensions.height / image.height).toFixed(2)
+    const advice = x === y
+      ? `multiply coordinates by ${x}`
+      : `multiply x coordinates by ${x} and y coordinates by ${y}`
+    scaled = ` (downscaled from ${image.originalDimensions.width}x${image.originalDimensions.height} px; `
+      + `${advice} to locate features in the original source)`
+  }
+  return `<path>${image.source}</path>
+<type>image</type>
+<content>
+${image.mediaType} image, ${image.width}x${image.height} px, ${image.bytes} bytes${scaled}
+</content>`
+}
+
+/** Model-facing text for the prompt mode: sources only, no image block. */
+function formatAnswer(value) {
+  const list = value.images.map(image => `- ${image.source}`).join('\n')
+  return `<sources>
+${list}
+</sources>
+<answer>
+${value.answer}
+</answer>`
+}
+
+/** Current routed provider/model of the calling agent. */
+function resolveCallingRoute(exec) {
+  const routed = exec.agent?.session?.requestHeader?.()?.config
+  const provider = routed?.provider ?? exec.agent?.options?.provider
+  const model = routed?.model ?? exec.agent?.options?.model
+  if (provider === undefined || model === undefined) {
+    throw new Error('cannot read images: the current model route could not be resolved')
+  }
+  return { provider, model }
+}
+
+/** Route for the prompt call: the configured override, else the calling route. */
+function resolveVqaRoute(exec, config, callingRoute) {
+  if (config.vqaProvider !== undefined && config.vqaModel !== undefined) {
+    return { provider: config.vqaProvider, model: config.vqaModel }
+  }
+  return callingRoute
+}
+
+/** Require the exact route to declare image input. */
+async function assertImageCapable(ctx, route, displaySource) {
+  const llm = ctx.get('llm')
+  if (llm === undefined) {
+    throw new Error(`cannot read "${displaySource}" as an image: no llm service is mounted`)
+  }
+  const info = await llm.resolveModelInfo(route.provider, route.model)
+  if (info.inputModalities === undefined || !info.inputModalities.includes('image')) {
+    throw new Error(
+      `cannot read "${displaySource}" as an image: model "${route.model}" does not declare image input; `
+      + 'switch to an image-capable model or configure config.vqaProvider/config.vqaModel',
+    )
+  }
+}
+
+/** Resolve one local path in the session's current directory. */
+async function resolveLocalTarget(ctx, exec, source) {
+  const fs = ctx.get('fs')
+  if (fs === undefined) throw new Error('cannot read images: no filesystem service is mounted')
+  const options = { signal: exec.signal }
+  const workingDirectory = ctx.get('workingDirectory')
+  if (workingDirectory !== undefined && exec.agent !== undefined) {
+    const cwd = await workingDirectory.ensure(exec.agent, exec.signal)
+    if (cwd !== undefined) options.cwd = cwd
+  }
+  return fs.resolve(source, options)
+}
+
+/** Read a response body without ever buffering more than the remote cap. */
+async function readBoundedBody(response, maxBytes, href) {
+  if (response.body === null || typeof response.body.getReader !== 'function') {
+    const data = new Uint8Array(await response.arrayBuffer())
+    if (data.byteLength > maxBytes) {
+      throw new Error(`cannot fetch "${href}": the response is over the ${maxBytes}-byte remote limit`)
+    }
+    return data
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        throw new Error(`cannot fetch "${href}": the response is over the ${maxBytes}-byte remote limit`)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    try {
+      await reader.cancel()
+    } catch {
+      // The stream is already settled or closed; nothing left to release.
+    }
+  }
+  const data = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    data.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return data
+}
+
+/** Fetch one remote image under the byte cap, the timeout, and cancellation. */
+async function fetchRemoteImage(ctx, exec, source, config) {
+  let url
+  try {
+    url = new URL(source)
+  } catch {
+    throw new Error(`cannot read "${source}": not a valid URL`)
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`cannot read "${source}": only http and https image URLs are supported`)
+  }
+  if (typeof globalThis.fetch !== 'function') {
+    throw new Error('cannot read a remote image: this runtime has no fetch implementation')
+  }
+  const controller = new AbortController()
+  const forwardAbort = () => controller.abort(exec.signal.reason)
+  exec.signal.addEventListener('abort', forwardAbort, { once: true })
+  const timer = setTimeout(() => controller.abort(new Error('timed out')), config.fetchTimeoutMs)
+  try {
+    const response = await globalThis.fetch(url.href, {
+      signal: controller.signal,
+      redirect: 'follow',
+      headers: { accept: 'image/png,image/jpeg,image/webp,image/gif;q=0.9,*/*;q=0.1' },
+    })
+    if (!response.ok) {
+      throw new Error(`cannot fetch "${url.href}": HTTP ${response.status}`)
+    }
+    const declaredLength = Number(response.headers.get('content-length'))
+    if (Number.isFinite(declaredLength) && declaredLength > config.maxUrlBytes) {
+      throw new Error(
+        `cannot fetch "${url.href}": the response declares ${declaredLength} bytes, `
+        + `over the ${config.maxUrlBytes}-byte remote limit`,
+      )
+    }
+    const data = await readBoundedBody(response, config.maxUrlBytes, url.href)
+    const contentType = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
+    const detected = sniffImageMediaType(data)
+    if (detected === undefined) {
+      throw new Error(
+        `cannot read "${url.href}": the response body is not a supported PNG/JPEG/WebP/GIF image`
+        + `${contentType === '' ? '' : ` (content-type ${contentType})`}`,
+      )
+    }
+    if (contentType.startsWith('image/') && contentType !== detected) {
+      throw new Error(
+        `cannot read "${url.href}": content-type ${contentType} does not match the ${detected} file signature`,
+      )
+    }
+    let pathName = url.pathname
+    try {
+      pathName = decodeURIComponent(pathName)
+    } catch {
+      // A malformed escape sequence keeps the raw path for the attachment name.
+    }
+    const name = basename(pathName) || `remote-image.${detected.slice('image/'.length)}`
+    return { data, mediaType: detected, name }
+  } catch (error) {
+    if (exec.signal.aborted) {
+      throw new Error(`cannot fetch "${url.href}": the call was cancelled`)
+    }
+    if (controller.signal.aborted) {
+      throw new Error(`cannot fetch "${url.href}": the request timed out after ${config.fetchTimeoutMs} ms`)
+    }
+    throw error
+  } finally {
+    clearTimeout(timer)
+    exec.signal.removeEventListener('abort', forwardAbort)
+  }
+}
+
+/** Read, validate, and durably save one source; returns its structured record. */
+async function readOneSource(ctx, exec, source, config) {
+  const attachments = ctx.get('attachments')
+  if (attachments === undefined) {
+    throw new Error('cannot read images: no attachment service is mounted')
+  }
+  const limits = attachments.imageLimits
+  const byteCap = Math.min(limits.maxImageBytes, limits.maxMessageImageBytes)
+  if (isRemoteSource(source)) {
+    const remote = await fetchRemoteImage(ctx, exec, source, config)
+    assertDeploymentAccepts(attachments, remote.mediaType, source)
+    let ref
+    try {
+      ref = await attachments.saveImage({ data: remote.data, mediaType: remote.mediaType, name: remote.name })
+    } catch (error) {
+      throw new Error(`cannot read "${source}": ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return imageRecord(source, ref)
+  }
+
+  const extension = extname(source).toLowerCase()
+  const declared = mediaTypeForPath(source)
+  if (declared === undefined && extension !== '') {
+    throw new Error(
+      `cannot read "${source}": the ${extension} extension does not declare a supported image format; `
+      + 'read_image accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats',
+    )
+  }
+  if (declared !== undefined) assertDeploymentAccepts(attachments, declared, source)
+  const fs = ctx.get('fs')
+  const target = await resolveLocalTarget(ctx, exec, source)
+  const info = await fs.stat(target, exec.signal)
+  if (info === undefined) throw new Error(`cannot read "${target.displayPath}": not found`)
+  if (info.type !== 'file') throw new Error(`cannot read "${target.displayPath}": not a regular file`)
+  const data = await fs.readBytes(target, exec.signal, byteCap)
+  const mediaType = declared ?? sniffImageMediaType(data)
+  if (mediaType === undefined) {
+    throw new Error(
+      `cannot read "${target.displayPath}": the file content is not a supported image format; `
+      + 'read_image accepts PNG/JPEG/WebP/GIF',
+    )
+  }
+  if (declared === undefined) assertDeploymentAccepts(attachments, mediaType, target.displayPath)
+  let ref
+  try {
+    ref = await attachments.saveImage({ data, mediaType, name: basename(target.displayPath) })
+  } catch (error) {
+    throw new Error(`cannot read "${target.displayPath}": ${error instanceof Error ? error.message : String(error)}`)
+  }
+  return imageRecord(target.displayPath, ref)
+}
+
+/** Answer one prompt over the saved images through one independent one-shot call. */
+async function answerPrompt(ctx, exec, route, images, prompt, config) {
+  const llm = ctx.get('llm')
+  if (llm === undefined) throw new Error('cannot answer the prompt: no llm service is mounted')
+  const content = [
+    { type: 'text', text: prompt },
+    ...images.map(image => ({
+      type: 'image',
+      attachment: {
+        attachmentId: image.attachmentId,
+        mediaType: image.mediaType,
+        bytes: image.bytes,
+        width: image.width,
+        height: image.height,
+        ...image.name === undefined ? {} : { name: image.name },
+        ...image.originalDimensions === undefined
+          ? {}
+          : { originalDimensions: { ...image.originalDimensions } },
+      },
+    })),
+  ]
+  const request = {
+    provider: route.provider,
+    model: route.model,
+    system: config.vqaSystem,
+    messages: [{ role: 'user', content }],
+    maxTokens: config.vqaMaxTokens,
+    signal: exec.signal,
+  }
+  let deltas = ''
+  const blocks = []
+  for await (const chunk of llm.stream(request)) {
+    if (chunk.type === 'text-delta') deltas += chunk.text
+    else if (chunk.type === 'block-end' && chunk.block?.type === 'text') blocks.push(chunk.block.text)
+    else if (chunk.type === 'finish') {
+      const reason = chunk.reason
+      if (reason.kind === 'error') {
+        throw new Error(`cannot answer the prompt: ${reason.failure.message}`)
+      }
+      if (reason.kind === 'aborted') throw new Error('cannot answer the prompt: the call was cancelled')
+    }
+  }
+  const answer = (deltas.trim().length > 0 ? deltas : blocks.join('')).trim()
+  if (answer.length === 0) throw new Error('cannot answer the prompt: the model returned no text')
+  return answer
+}
+
+/** Build the model-facing tool definition bound to this plugin instance. */
+function buildDefinition(ctx, config) {
+  return {
+    name: TOOL_NAME,
+    description: 'Read one or more images and return them to the conversation, '
+      + 'or answer a prompt about them without attaching the images. '
+      + 'Each source is a local path or an http(s) URL. Large images are downscaled automatically; '
+      + 'do not install image libraries or create thumbnails to inspect an image.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sources'],
+      properties: {
+        sources: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Local paths or http(s) URLs of PNG/JPEG/WebP/GIF images, in reading order. '
+            + `At most ${config.maxImages} per call; relative paths use the session working directory.`,
+        },
+        prompt: {
+          type: 'string',
+          description: 'Optional question about the images. When present, the call answers it in a separate '
+            + 'one-shot model call and only that text answer enters the conversation, with no image blocks. '
+            + 'Omit it to attach the images themselves.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['images'],
+        properties: {
+          images: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['source', 'attachmentId', 'mediaType', 'bytes', 'width', 'height'],
+              properties: {
+                source: { type: 'string' },
+                attachmentId: { type: 'string' },
+                mediaType: { type: 'string', enum: SUPPORTED_MEDIA_TYPES },
+                bytes: { type: 'integer' },
+                width: { type: 'integer' },
+                height: { type: 'integer' },
+                name: { type: 'string' },
+                originalDimensions: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['width', 'height'],
+                  properties: {
+                    width: { type: 'integer' },
+                    height: { type: 'integer' },
+                  },
+                },
+              },
+            },
+          },
+          answer: { type: 'string' },
+          prompt: { type: 'string' },
+        },
+      },
+      render(_args, value) {
+        if (typeof value.answer === 'string') {
+          return [{ type: 'text', text: formatAnswer(value) }]
+        }
+        const content = []
+        for (const image of value.images) {
+          content.push({ type: 'text', text: formatImageEnvelope(image) })
+          content.push({ type: 'image', attachment: imageRefFromRecord(image) })
+        }
+        return content
+      },
+      presentationMeta(_args, value) {
+        return { sources: value.images.map(image => image.source) }
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const sources = args?.sources
+      if (!Array.isArray(sources) || sources.length === 0) {
+        throw new Error('invalid arguments: sources must be a non-empty array of paths or http(s) URLs')
+      }
+      if (sources.length > config.maxImages) {
+        throw new Error(
+          `invalid arguments: sources has ${sources.length} entries; at most ${config.maxImages} images per call`,
+        )
+      }
+      const trimmed = sources.map((source, index) => {
+        if (typeof source !== 'string' || source.trim().length === 0) {
+          throw new Error(`invalid arguments: sources[${index}] must be a non-empty string`)
+        }
+        return source.trim()
+      })
+      const requestedPrompt = typeof args?.prompt === 'string' && args.prompt.trim().length > 0
+        ? args.prompt.trim()
+        : undefined
+
+      const callingRoute = resolveCallingRoute(exec)
+      const vqaRoute = requestedPrompt === undefined ? undefined : resolveVqaRoute(exec, config, callingRoute)
+      await assertImageCapable(ctx, vqaRoute ?? callingRoute, trimmed.join(', '))
+
+      const images = []
+      for (const source of trimmed) {
+        images.push(await readOneSource(ctx, exec, source, config))
+      }
+      const attachments = ctx.get('attachments')
+      const totalBytes = images.reduce((sum, image) => sum + image.bytes, 0)
+      if (attachments !== undefined && totalBytes > attachments.imageLimits.maxMessageImageBytes) {
+        throw new Error(
+          `cannot read ${images.length} images: ${totalBytes} bytes total is over the deployment's `
+          + `${attachments.imageLimits.maxMessageImageBytes}-byte message limit; read fewer or smaller images`,
+        )
+      }
+      if (requestedPrompt === undefined) return { images }
+      const answer = await answerPrompt(ctx, exec, vqaRoute, images, requestedPrompt, config)
+      return { images, answer, prompt: requestedPrompt }
+    },
+    presentCall(args) {
+      const sources = args?.sources
+      if (!Array.isArray(sources) || sources.length === 0) return undefined
+      const readable = sources.filter(source => typeof source === 'string' && source.trim().length > 0)
+      if (readable.length === 0) return undefined
+      const label = readable.length === 1 ? readable[0] : `${readable.length} images`
+      return {
+        card: 'generic',
+        title: `Read image ${label}`,
+        kind: 'read',
+        locations: readable.filter(source => !isRemoteSource(source)).map(source => ({ path: source })),
+      }
+    },
+  }
+}
+
+/**
+ * Register the replacement in one Agent scope so it shadows the built-in
+ * definition for that Agent only.
+ * @param ctx - plugin context used for diagnostics.
+ * @param agentCtx - the Agent's scoped context.
+ * @param definition - the replacement definition.
+ * @returns the exact disposer that lifts the shadow, or undefined when the shadow failed.
+ */
+function shadowInAgentScope(ctx, agentCtx, definition) {
+  if (agentCtx?.tools === undefined) return undefined
+  try {
+    return agentCtx.tools.register(definition)
+  } catch (error) {
+    ctx.logger?.warn?.(
+      `read-image-plus: cannot shadow "${TOOL_NAME}" in this Agent scope: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    )
+    return undefined
+  }
+}
+
+/** Route the Settings page uses to read and write this row's config. */
+const CONFIG_ROUTE = '/api/read-image-plus/config'
+
+/** Form keys the Settings page may write, in the order the form shows them. */
+const CONFIG_FORM_KEYS = [
+  'maxImages',
+  'maxUrlBytes',
+  'fetchTimeoutMs',
+  'vqaProvider',
+  'vqaModel',
+  'vqaMaxTokens',
+  'vqaSystem',
+]
+
+/** Form keys that must stay positive integers. */
+const NUMERIC_FORM_KEYS = new Set(['maxImages', 'maxUrlBytes', 'fetchTimeoutMs', 'vqaMaxTokens'])
+
+/** Answer one Settings request with JSON. */
+function sendJson(res, status, body) {
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.end(JSON.stringify(body))
+}
+
+/** Read a small JSON request body. */
+async function readJsonRequest(req, limit = 64 * 1024) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > limit) throw new Error('请求体过大')
+    chunks.push(chunk)
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim()
+  if (text === '') return {}
+  const parsed = JSON.parse(text)
+  if (parsed === null || typeof parsed !== 'object') throw new Error('请求体必须是 JSON 对象')
+  return parsed
+}
+
+/** Provider/model routes offered to the Settings form, cached briefly. */
+let routeCache = { at: 0, routes: [] }
+const ROUTE_CACHE_MS = 60_000
+
+/**
+ * List the provider routes this installation has an adapter for, each with the
+ * models it advertises, so the form can offer them instead of free text.
+ * @param scope - a context that injected the `llm` service.
+ * @returns `{ id, name, models: [{ id, name, image }] }` entries.
+ */
+async function describeRouteOptions(scope) {
+  const llm = scope?.get?.('llm')
+  if (llm === undefined) return []
+  if (Date.now() - routeCache.at < ROUTE_CACHE_MS) return routeCache.routes
+  let providers = []
+  try {
+    providers = llm.listProviders() ?? []
+  } catch {
+    providers = []
+  }
+  const routes = []
+  for (const provider of providers) {
+    const id = String(provider?.id ?? '')
+    if (id === '') continue
+    let models = []
+    try {
+      models = (await llm.listModels(id)) ?? []
+    } catch {
+      models = []
+    }
+    routes.push({
+      id,
+      name: String(provider?.name ?? id),
+      models: models
+        .map(model => ({
+          id: String(model?.id ?? ''),
+          name: String(model?.name ?? model?.id ?? ''),
+          image: Array.isArray(model?.inputModalities) && model.inputModalities.includes('image'),
+        }))
+        .filter(model => model.id !== ''),
+    })
+  }
+  routeCache = { at: Date.now(), routes }
+  return routes
+}
+
+/** The config editor together with this bundle's row, when both exist. */
+function locateConfigEditor(scope) {
+  const editor = scope?.get?.('configEditor')
+  if (editor === undefined) return undefined
+  let entries
+  try {
+    entries = editor.entries()
+  } catch {
+    return undefined
+  }
+  const entry = entries.find((item) => {
+    const id = String(item?.id ?? '')
+    return id === 'read-image-plus'
+      || id === 'include:read-image-plus'
+      || id.endsWith(':read-image-plus')
+      || item?.options?.id === 'read-image-plus'
+  })
+  if (entry === undefined) return undefined
+  return { editor, entry }
+}
+
+/** Serve GET (read) and POST (write) for the row config. */
+async function handleConfigRequest(editorScope, llmScope, req, res) {
+  try {
+    const located = locateConfigEditor(editorScope)
+    if (located === undefined) {
+      sendJson(res, 503, { ok: false, error: '此 profile 没有可用的配置编辑器' })
+      return
+    }
+    const { editor, entry } = located
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const row = editor.configuration().find(item => item?.entry === entry
+        || String(item?.entry?.id ?? '') === String(entry.id))
+      let routes = []
+      try {
+        routes = await describeRouteOptions(llmScope)
+      } catch {
+        routes = []
+      }
+      sendJson(res, 200, {
+        ok: true,
+        value: { ...(row?.inherited ?? {}), ...(row?.override ?? {}) },
+        routes,
+      })
+      return
+    }
+    if (req.method !== 'POST') {
+      res.setHeader('allow', 'GET, HEAD, POST')
+      sendJson(res, 405, { ok: false, error: '只支持 GET 与 POST' })
+      return
+    }
+    const body = await readJsonRequest(req)
+    const invalid = []
+    await editor.edit(entry, (current) => {
+      const next = { ...current }
+      for (const key of CONFIG_FORM_KEYS) {
+        if (!(key in body)) continue
+        const value = body[key]
+        // An empty field clears the value, restoring the schema default.
+        if (value === null || value === undefined || value === '') {
+          delete next[key]
+          continue
+        }
+        if (NUMERIC_FORM_KEYS.has(key)) {
+          const parsed = typeof value === 'number' ? value : Number(value)
+          if (!Number.isInteger(parsed) || parsed < 1) {
+            invalid.push(`${key} 需要正整数`)
+            continue
+          }
+          next[key] = parsed
+          continue
+        }
+        const text = typeof value === 'string' ? value.trim() : ''
+        if (text.length === 0) {
+          invalid.push(`${key} 需要非空字符串`)
+          continue
+        }
+        next[key] = text
+      }
+      if (invalid.length > 0) throw new Error(invalid.join('；'))
+      // The route fields are validated as a pair: a provider without a model
+      // would fail the plugin's own config validation on the next load.
+      if (Boolean(next.vqaProvider) !== Boolean(next.vqaModel)) {
+        throw new Error('VQA provider 与 VQA model 需要同时填写或同时留空')
+      }
+      return next
+    })
+    sendJson(res, 200, { ok: true })
+  } catch (error) {
+    sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+  }
+}
+
+/**
+ * Register `read_image` for every live Agent and every Agent created later.
+ * Each shadow belongs to the Agent scope, so an effect owned by this plugin also
+ * releases it: disabling the plugin restores the built-in definition.
+ * @param ctx - the plugin context.
+ * @param rawConfig - the Loader row config.
+ */
+export function apply(ctx, rawConfig) {
+  const config = resolveConfig(rawConfig)
+  const definition = buildDefinition(ctx, config)
+  const shadowed = new Map()
+  let attached = 0
+
+  const attach = (agent) => {
+    const id = agent?.id
+    if (id === undefined || agent.ctx === undefined) return
+    if (shadowed.has(id)) return
+    const dispose = shadowInAgentScope(ctx, agent.ctx, definition)
+    if (dispose === undefined) return
+    shadowed.set(id, dispose)
+    attached += 1
+    ctx.effect(() => () => {
+      shadowed.delete(id)
+      try {
+        dispose()
+      } catch {
+        // The Agent scope may already have released this registration.
+      }
+    }, 'read-image-plus: read_image shadow')
+  }
+
+  const agents = ctx.get('agents')
+  if (agents !== undefined) {
+    try {
+      for (const agent of agents.list()) attach(agent)
+    } catch (error) {
+      ctx.logger?.warn?.(`read-image-plus: cannot attach to live agents: ${String(error)}`)
+    }
+  }
+
+  ctx.on('agent/created', (payload) => {
+    try {
+      attach(payload?.agent)
+    } catch (error) {
+      ctx.logger?.warn?.(`read-image-plus: cannot attach to a new agent: ${String(error)}`)
+    }
+  })
+
+  // A resumed session reuses its id, so a disposed Agent must not block re-attachment.
+  ctx.on('agent/disposed', (payload) => {
+    const id = payload?.agent?.id
+    if (id !== undefined) shadowed.delete(id)
+  })
+
+  ctx.logger?.info?.(`read-image-plus: replaced ${TOOL_NAME} for ${attached} live agent(s)`)
+
+  // Both optional services arrive through injection: reading them eagerly during
+  // apply would miss a service that mounts later.
+  let editorScope = ctx
+  ctx.inject(['configEditor'], (scope) => {
+    editorScope = scope
+    scope.effect(() => () => {
+      if (editorScope === scope) editorScope = ctx
+    }, 'read-image-plus: config editor scope')
+  })
+
+  let llmScope = ctx
+  ctx.inject(['llm'], (scope) => {
+    llmScope = scope
+    scope.effect(() => () => {
+      if (llmScope === scope) llmScope = ctx
+    }, 'read-image-plus: llm scope')
+  })
+
+  // The Settings form writes through this route. Waiting for the service keeps
+  // the plugin loadable in profiles without a web carrier (CLI), where the row
+  // simply keeps its file-based config.
+  ctx.inject(['webServer'], (web) => {
+    web.effect(
+      () => web.get('webServer').register({
+        kind: 'exact',
+        path: CONFIG_ROUTE,
+        handler: (req, res) => {
+          void handleConfigRequest(editorScope, llmScope, req, res)
+        },
+      }),
+      'read-image-plus: settings route',
+    )
+  })
+}

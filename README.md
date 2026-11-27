@@ -1,0 +1,58 @@
+# dsh-read-image-plus · 增强读图
+
+替换 DSH 内置的 `read_image`：一次读取**多张**图片，支持本地路径与 `http(s)` 在线图片；传入 `prompt` 时改用一次独立模型调用做 VQA，**只把文字答案带进上下文**，不附加图片块。
+
+## 安装
+
+```bash
+# 在 DSH 里安装（发布后）
+#   插件 → 安装 → dsh-read-image-plus
+```
+
+或从本地目录安装：
+
+```bash
+pnpm add link:C:/path/to/dsh-plugins/read-image-plus
+```
+
+安装后在 **插件 → 已安装** 里启用；它会在每个 Agent 作用域内遮蔽内置 `read_image`，内置那一行不必关闭。
+
+## 用法
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `sources` | `string[]` | PNG/JPEG/WebP/GIF 的本地路径或 `http(s)` URL。相对路径按会话工作目录解析；本地文件可无扩展名，按字节识别。 |
+| `prompt` | `string?` | 关于这些图片的问题。 |
+
+```js
+// 附图模式：与内置行为一致，图片块进入上下文
+read_image({ sources: ["D:/shots/ui.png", "https://example.com/chart.png"] })
+
+// VQA 模式：独立模型调用作答，只回文字
+read_image({ sources: ["D:/shots/a.png", "D:/shots/b.png"], prompt: "这两张图有哪些差异？" })
+```
+
+## 配置
+
+设置 → 插件 → 已安装 → 增强读图 → 该行的配置入口。表单会：
+
+- 从宿主 `llm` 服务实时读取 **已配置的提供商与模型**，两个下拉**只列声明了图片输入的路由**（VQA 必须能收图）；没有图片模型的路由灰显说明，已存但当前不可用的组合保留为「已配置：…」并允许手填。
+- 其余字段：单次图片数上限、在线字节上限、抓取超时、VQA 输出 token 上限、VQA system 提示词。
+
+provider 与 model 都留空表示沿用调用方 Agent 自己的路由；两者必须成对设置。
+
+完整说明（替换机制、已验证行为、限制）见 [docs/DETAIL.md](docs/DETAIL.md)，它同时是本插件的详情页。
+
+## 与 `dsh-read-image-view` 的关系
+
+`dsh-read-image-view` 的图片卡片只认内置 `read_image` 的入参 `file_path`（`lib/read-image-core.mjs:73`），而本插件的入参是 `sources`，因此同时启用时：**图片仍由基础渲染器正常显示**，但该插件的整图预览 / 多图切换 / 缩放不会作用于本插件的调用结果。上游 fix 见 [PUBLISH.md](PUBLISH.md) 记录的 issue 链接。
+
+## 限制
+
+- 在线图片匿名抓取：不转发会话的 cookie、`Authorization` 或代理凭据。
+- 任何 `http(s)` 主机都会抓取，包括环回与内网地址；只指向你有权访问的主机。
+- 任一来源失败即整次调用失败，之前已入库的图片会留在附件库但无人引用。
+
+## 许可证
+
+MIT

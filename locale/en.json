@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Read image plus",
+    "description": "Replaces read_image with reads of one or more local or remote images, and an optional prompt answered in a separate model call instead of attaching image blocks.",
+    "detail": "docs/DETAIL.md"
+  }
+}

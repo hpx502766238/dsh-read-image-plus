@@ -1,0 +1,59 @@
+{
+  "name": "dsh-read-image-plus",
+  "version": "0.1.2",
+  "description": "替换内置 read_image：一次读取多张本地或在线图片；传入 prompt 时改用独立模型调用作答，只把文字答案带入上下文。",
+  "type": "module",
+  "license": "MIT",
+  "author": "hpx502766238",
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "read-image",
+    "image",
+    "vision",
+    "vqa",
+    "web"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hpx502766238/dsh-read-image-plus.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hpx502766238/dsh-read-image-plus/issues"
+  },
+  "homepage": "https://github.com/hpx502766238/dsh-read-image-plus#readme",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "vendor",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "PUBLISH.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "增强读图",
+    "description": "替换 read_image：一次读取一张或多张本地图片或在线图片；传入 prompt 时改用独立模型调用作答，只把文字答案带入上下文。",
+    "detail": "docs/DETAIL.md"
+  }
+}

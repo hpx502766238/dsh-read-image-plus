@@ -1,0 +1,8 @@
+- insert:
+    - id: read-image-plus
+      name: 'dsh-read-image-plus'
+      config:
+        maxImages: 8
+        maxUrlBytes: 20971520
+        fetchTimeoutMs: 30000
+        vqaMaxTokens: 1024
