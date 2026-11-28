@@ -5,4 +5,4 @@
         maxImages: 8
         maxUrlBytes: 20971520
         fetchTimeoutMs: 30000
-        vqaMaxTokens: 1024
+        vqaMaxTokens: 4096

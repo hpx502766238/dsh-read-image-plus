@@ -35,8 +35,8 @@ export const Config = z === undefined ? undefined : z.object({
     .description('prompt 模式使用的 provider；留空沿用当前模型路由'),
   vqaModel: z.string()
     .description('prompt 模式使用的 model；留空沿用当前模型路由'),
-  vqaMaxTokens: z.number().default(1024)
-    .description('prompt 回答的最大输出 token 数'),
+  vqaMaxTokens: z.number().default(4096)
+    .description('prompt 回答的输出预算（含模型思考消耗的 token）；推理型模型建议 4096 以上'),
   vqaSystem: z.string()
     .default('You answer questions about the provided image or images. '
       + 'Base the answer only on what is visible in them, and be concise.')
@@ -67,7 +67,7 @@ const DEFAULT_CONFIG = {
   fetchTimeoutMs: 30_000,
   vqaProvider: undefined,
   vqaModel: undefined,
-  vqaMaxTokens: 1024,
+  vqaMaxTokens: 4096,
   vqaSystem: 'You answer questions about the provided image or images. '
     + 'Base the answer only on what is visible in them, and be concise.',
 }
@@ -403,6 +403,57 @@ async function readOneSource(ctx, exec, source, config) {
   return imageRecord(target.displayPath, ref)
 }
 
+/** Hard ceiling for the automatic budget escalation after a reasoning-only truncation. */
+const VQA_RETRY_CEILING = 8192
+
+/** One streaming attempt: collect visible text plus the evidence needed to explain an empty answer. */
+async function streamAnswer(llm, route, baseRequest, maxTokens) {
+  const request = { ...baseRequest, maxTokens }
+  const seen = new Map()
+  const blocks = []
+  let deltas = ''
+  let reasoning = 0
+  let finishKind = 'none'
+  for await (const chunk of llm.stream(request)) {
+    seen.set(chunk.type, (seen.get(chunk.type) ?? 0) + 1)
+    if (chunk.type === 'text-delta') deltas += chunk.text
+    else if (chunk.type === 'reasoning-delta') reasoning += chunk.text.length
+    else if (chunk.type === 'block-end' && chunk.block?.type === 'text') blocks.push(chunk.block.text)
+    else if (chunk.type === 'finish') {
+      finishKind = chunk.reason?.kind ?? 'unknown'
+      if (chunk.reason.kind === 'error') {
+        throw new Error(`cannot answer the prompt: ${chunk.reason.failure.message}`)
+      }
+      if (chunk.reason.kind === 'aborted') throw new Error('cannot answer the prompt: the call was cancelled')
+    }
+  }
+  return {
+    text: (deltas.trim().length > 0 ? deltas : blocks.join('')).trim(),
+    finishKind,
+    reasoning,
+    blocks: blocks.length,
+    chunkTypes: [...seen.keys()],
+    maxTokens,
+  }
+}
+
+/** Explain an attempt that produced no visible text, naming the real cause. */
+function describeEmptyAnswer(attempt, configuredTokens) {
+  const stats = `finish=${attempt.finishKind}, 推理字符=${attempt.reasoning}, `
+    + `文本块=${attempt.blocks}, 分块类型=${attempt.chunkTypes.join('/') || 'none'}`
+  if (attempt.finishKind === 'max-tokens') {
+    return 'cannot answer the prompt: 模型在写出正文前用完了输出预算（max-tokens 截断，推理内容已消耗 '
+      + `${attempt.reasoning} 字符）；已自动把预算从 ${configuredTokens} 提升到 ${attempt.maxTokens} 仍未写出正文。`
+      + '请提高「VQA 最大输出 token」（建议 ≥ 4096），或把 VQA 路由换到非推理模型。'
+      + `（${stats}）`
+  }
+  if (attempt.reasoning > 0) {
+    return 'cannot answer the prompt: 模型只输出了思考内容、没有输出正文'
+      + `（${stats}）；请重试一次，或把 VQA 路由换到非推理模型。`
+  }
+  return `cannot answer the prompt: 模型没有返回任何文本（${stats}）。`
+}
+
 /** Answer one prompt over the saved images through one independent one-shot call. */
 async function answerPrompt(ctx, exec, route, images, prompt, config) {
   const llm = ctx.get('llm')
@@ -424,30 +475,21 @@ async function answerPrompt(ctx, exec, route, images, prompt, config) {
       },
     })),
   ]
-  const request = {
+  const baseRequest = {
     provider: route.provider,
     model: route.model,
     system: config.vqaSystem,
     messages: [{ role: 'user', content }],
-    maxTokens: config.vqaMaxTokens,
     signal: exec.signal,
   }
-  let deltas = ''
-  const blocks = []
-  for await (const chunk of llm.stream(request)) {
-    if (chunk.type === 'text-delta') deltas += chunk.text
-    else if (chunk.type === 'block-end' && chunk.block?.type === 'text') blocks.push(chunk.block.text)
-    else if (chunk.type === 'finish') {
-      const reason = chunk.reason
-      if (reason.kind === 'error') {
-        throw new Error(`cannot answer the prompt: ${reason.failure.message}`)
-      }
-      if (reason.kind === 'aborted') throw new Error('cannot answer the prompt: the call was cancelled')
-    }
+  const configuredTokens = config.vqaMaxTokens
+  let attempt = await streamAnswer(llm, route, baseRequest, configuredTokens)
+  if (attempt.text === '' && attempt.finishKind === 'max-tokens') {
+    const escalated = Math.min(configuredTokens * 2, VQA_RETRY_CEILING)
+    if (escalated > configuredTokens) attempt = await streamAnswer(llm, route, baseRequest, escalated)
   }
-  const answer = (deltas.trim().length > 0 ? deltas : blocks.join('')).trim()
-  if (answer.length === 0) throw new Error('cannot answer the prompt: the model returned no text')
-  return answer
+  if (attempt.text === '') throw new Error(describeEmptyAnswer(attempt, configuredTokens))
+  return attempt.text
 }
 
 /** Build the model-facing tool definition bound to this plugin instance. */

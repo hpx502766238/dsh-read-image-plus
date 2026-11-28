@@ -38,10 +38,14 @@ provider 与 model 都留空表示沿用调用方 Agent 自己的路由。这两
 | `maxUrlBytes` | `20971520` | 远程响应字节上限（20 MiB）；响应体按流读取，超额即中止。本地读取走附件库自身的限制。 |
 | `fetchTimeoutMs` | `30000` | 单个 URL 的抓取超时。 |
 | `vqaProvider` / `vqaModel` | 未设置 | prompt 调用使用的路由。要么都填，要么都不填；不填即沿用调用方 Agent 的当前路由。 |
-| `vqaMaxTokens` | `1024` | prompt 回答的输出上限。 |
+| `vqaMaxTokens` | `4096` | prompt 回答的输出预算，**包含模型思考消耗的 token**。推理型模型会先输出 reasoning 再写正文，预算太小会在正文开始前就被截断；此时插件自动把预算翻倍重试一次（上限 8192），仍无正文才报错。 |
 | `vqaSystem` | 内置一句话 | prompt 调用的 system 提示词。 |
 
 `prompt` 使用的路由必须声明图片输入；不传 `prompt` 时，要求的是调用方 Agent 自己的路由。不满足条件会直接报错，而不是让运行时把图片换成一串文本占位符。
+
+### 为什么之前会报「模型没有返回文本」
+
+客户端只累积 `text-delta` 与 `text` 块，而推理型路由会先产出 `reasoning-delta`。当 `finish` 是 `max-tokens` 且思考已吃满预算时，正文一个字都没有，旧版本于是报 `the model returned no text`——真实原因是**预算截断**，不是模型拒答。现在这种情况会明确报告截断与已消耗的思考量，并先自动提额重试。另一个已知细节：部分路由（如自定义的 `deepseek-account`）根本不采纳请求里的 `maxTokens`，在那类路由上该字段无论设多少都不起作用。
 
 ## 替换是如何做到的
 
