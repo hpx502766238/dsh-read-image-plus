@@ -9,6 +9,8 @@ name: publish
 #   repository:        dsh-read-image-plus
 #   workflow filename: publish.yml
 #   environment:       (leave empty)
+#   allowed actions:   must include "npm publish" — npm stage publish alone makes
+#                      `npm publish` fail with "OIDC permission denied for this action"
 #
 # Release procedure: bump "version" in package.json, commit, then push a tag
 # that matches it (`git tag v0.1.5 && git push origin v0.1.5`).
@@ -16,11 +18,10 @@ name: publish
 on:
   push:
     tags: ['v*']
-    branches: ['main'] # TEMP: diagnostics run, remove with the log-upload step
   workflow_dispatch:
 
 permissions:
-  contents: write # TEMP: uploads the publish log, remove with that step
+  contents: read
   id-token: write # required to mint the OIDC token npm exchanges for publish rights
 
 jobs:
@@ -30,8 +31,8 @@ jobs:
       - uses: actions/checkout@v4
 
       # No `registry-url` here: setup-node then writes an .npmrc containing
-      # `_authToken=${NODE_AUTH_TOKEN}`, which makes npm try token auth and
-      # refuse the OIDC exchange. The registry comes from publishConfig.
+      # `_authToken=${NODE_AUTH_TOKEN}`, which makes npm prefer token auth over
+      # the OIDC exchange. The registry comes from publishConfig instead.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -47,10 +48,6 @@ jobs:
       # version nobody tagged (or refuse the duplicate).
       - name: Check tag matches package.json
         run: |
-          case "$GITHUB_REF" in
-            refs/tags/*) ;;
-            *) echo "not a tag push ($GITHUB_REF); skipping the version guard"; exit 0 ;;
-          esac
           tag="${GITHUB_REF_NAME#v}"
           version="$(node -p "require('./package.json').version")"
           if [ "$tag" != "$version" ]; then
@@ -59,17 +56,4 @@ jobs:
           fi
 
       - name: Publish
-        run: |
-          set +e
-          npm publish --access public --loglevel verbose 2>&1 | tee publish.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            git config user.name 'github-actions[bot]'
-            git config user.email 'github-actions[bot]@users.noreply.github.com'
-            cp publish.log ci-publish.log
-            git checkout -B ci-publish-log
-            git add -f ci-publish.log
-            git commit -m "ci: publish log ${GITHUB_RUN_ID}"
-            git push --force origin ci-publish-log
-            exit "$status"
-          fi
+        run: npm publish --access public

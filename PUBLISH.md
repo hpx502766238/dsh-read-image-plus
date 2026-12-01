@@ -10,7 +10,10 @@ npm 包页面上的仓库链接来自 `package.json` 的 `repository` / `bugs` /
 
 1. 打开 `https://www.npmjs.com/package/dsh-read-image-plus/settings` → **Trusted Publisher** → **GitHub Actions**。
 2. 填：Organization/user `hpx502766238`，Repository `dsh-read-image-plus`，Workflow filename `publish.yml`，Environment 留空。
-3. 保存。此后工作流文件只认 `.github/workflows/publish.yml`，改名就要回到这里同步。
+3. **Allowed actions 里必须勾上 `npm publish`**（还要发 dist-tag 就一并勾 dist-tag 管理）。2026-09-03 之后新建的 trusted publisher 默认**只允许 `npm stage publish`**，此时 `npm publish` 会被 registry 以 `403 … OIDC permission denied for this action` 拒绝——OIDC 交换本身是成功的（日志里 `POST /-/npm/v1/oidc/token/exchange/package/dsh-read-image-plus 201`），只是换来的令牌没有直接发布的权限。这一条 0.1.5 首次走 CI 时实际踩到了。
+4. 保存。此后工作流文件只认 `.github/workflows/publish.yml`，改名就要回到这里同步。
+
+> 若 Allowed actions 里没有 `npm publish` 选项（账号仍处 staged publishing 流程），就把工作流的发布命令改成 `npm stage publish`，再到 npm 网页上人工批准该 staged 版本。CI 仍可全自动跑到「待批准」为止。
 
 之后发布：
 
@@ -25,6 +28,18 @@ git push origin main --tags
 工作流先跑 `npm test`，再校验 tag 与 `package.json` 的 `version` 一致，最后 `npm publish`。版本号或 tag 对不上会直接失败，不会发出错版本。
 
 注意：**已经存在于 registry 的版本号不能再发一次**。`v0.1.4` 那次工作流失败就是这个原因——0.1.4 先由终端手动发布（registry 时间 08:31Z，与本地产物字节一致），两分钟后的 tag 构建再发同版本号，`npm publish` 两秒内以 403 拒绝。看到 `Publish` 步骤秒失败先查 `npm view dsh-read-image-plus versions`，别急着怀疑 trusted publisher 配置。
+
+`v0.1.5` 那次失败是另一回事：测试与 tag 校验都通过，`Publish` 步骤先成功用 OIDC 换到令牌、签好 provenance，PUT 时才被拒（`OIDC permission denied for this action`）——原因是 trusted publisher 的 allowed actions 只放了 stage publish，见上文第 3 条。
+
+## 诊断 CI 失败（无法读取 Actions 日志时）
+
+本机没有 `gh`，GitHub 的 job logs REST 接口对匿名请求返回 403，所以工作流失败时可以用一个临时手段把日志取出来：在 `Publish` 步骤里 `tee` 一份输出，失败时把它提交到 `ci-publish-log` 分支，然后用 `https://raw.githubusercontent.com/hpx502766238/dsh-read-image-plus/ci-publish-log/ci-publish.log` 直接读。读完删分支：
+
+```powershell
+git push origin --delete ci-publish-log
+```
+
+0.1.5 的根因就是这样定位的（那次还顺带把 `--loglevel verbose` 打开，才看到 OIDC 交换 201 与 PUT 403 的分界）。
 
 ## 已发布
 
