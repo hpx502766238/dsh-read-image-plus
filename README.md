@@ -60,7 +60,7 @@ provider 与 model 都留空表示沿用调用方 Agent 自己的路由；两者
 
 ## 与 `dsh-read-image-view` 的关系
 
-`dsh-read-image-view` 的图片卡片只认内置 `read_image` 的入参 `file_path`（`lib/read-image-core.mjs:73`），而本插件的入参是 `sources`，因此同时启用时：**图片仍由基础渲染器正常显示**，但该插件的整图预览 / 多图切换 / 缩放不会作用于本插件的调用结果。上游 fix 见 [PUBLISH.md](PUBLISH.md) 记录的 issue 链接。
+`dsh-read-image-view` 的图片卡片只认内置 `read_image` 的入参 `file_path`（`lib/read-image-core.mjs:73`），而本插件的入参是 `sources`，因此同时启用时：**图片仍由基础渲染器正常显示**，但该插件的整图预览 / 多图切换 / 缩放不会作用于本插件的调用结果。上游 fix 见 [仓库里的 issue 记录](https://github.com/hpx502766238/dsh-read-image-plus/blob/main/PUBLISH.md)。
 
 ## 限制
 
