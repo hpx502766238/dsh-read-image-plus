@@ -24,6 +24,8 @@ git push origin main --tags
 
 工作流先跑 `npm test`，再校验 tag 与 `package.json` 的 `version` 一致，最后 `npm publish`。版本号或 tag 对不上会直接失败，不会发出错版本。
 
+注意：**已经存在于 registry 的版本号不能再发一次**。`v0.1.4` 那次工作流失败就是这个原因——0.1.4 先由终端手动发布（registry 时间 08:31Z，与本地产物字节一致），两分钟后的 tag 构建再发同版本号，`npm publish` 两秒内以 403 拒绝。看到 `Publish` 步骤秒失败先查 `npm view dsh-read-image-plus versions`，别急着怀疑 trusted publisher 配置。
+
 ## 已发布
 
 | 版本 | 状态 | 说明 |
@@ -33,7 +35,7 @@ git push origin main --tags
 | `0.1.1` | 已提交（staged 审核） | 修掉 BOM，但 `client.js` 仍用旧包名 `@local/…` 注册表单槽位，配置表单不会出现 |
 | `0.1.2` | 已发布 | 包名、客户端模块 id、`plugins.row.config` 槽位键统一为 `dsh-read-image-plus` |
 | `0.1.3` | 已发布 | 预算截断明确报错并自动提额重试；`vqaMaxTokens` 默认值提到 4096 |
-| `0.1.4` | 待发布 | 纯文本会话 + 已配 VQA 路由时，不带 `prompt` 的调用改为提示模型带 `prompt` 重试，不再被自身模型能力直接否掉 |
+| `0.1.4` | 已发布（终端手动，无 provenance） | 纯文本会话 + 已配 VQA 路由时，不带 `prompt` 的调用改为提示模型带 `prompt` 重试，不再被自身模型能力直接否掉 |
 
 ## 发布命令
 
