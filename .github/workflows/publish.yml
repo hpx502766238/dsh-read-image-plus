@@ -1,0 +1,55 @@
+name: publish
+
+# Publishes this package to npm through npm's OIDC trusted publisher, so no
+# long-lived NPM_TOKEN exists and every release carries a provenance statement.
+#
+# Before the first run, register this workflow on npmjs.com:
+#   package dsh-read-image-plus -> Settings -> Trusted Publisher -> GitHub Actions
+#   organization/user: hpx502766238
+#   repository:        dsh-read-image-plus
+#   workflow filename: publish.yml
+#   environment:       (leave empty)
+#
+# Release procedure: bump "version" in package.json, commit, then push a tag
+# that matches it (`git tag v0.1.4 && git push origin v0.1.4`).
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # required to mint the OIDC token npm exchanges for publish rights
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+
+      # Trusted publishing needs npm >= 11.5.1; the bundled one may be older.
+      - name: Update npm
+        run: npm install -g npm@latest && npm --version
+
+      - name: Test
+        run: npm test
+
+      # The tag and the manifest must agree, otherwise npm would publish a
+      # version nobody tagged (or refuse the duplicate).
+      - name: Check tag matches package.json
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$version" ]; then
+            echo "tag v$tag does not match package.json version $version" >&2
+            exit 1
+          fi
+
+      - name: Publish
+        run: npm publish --access public

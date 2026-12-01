@@ -1,5 +1,10 @@
 # dsh-read-image-plus · 增强读图
 
+[![npm](https://img.shields.io/npm/v/dsh-read-image-plus)](https://www.npmjs.com/package/dsh-read-image-plus)
+[![downloads](https://img.shields.io/npm/dm/dsh-read-image-plus)](https://www.npmjs.com/package/dsh-read-image-plus)
+[![license](https://img.shields.io/npm/l/dsh-read-image-plus)](LICENSE)
+[![GitHub](https://img.shields.io/github/stars/hpx502766238/dsh-read-image-plus?logo=github)](https://github.com/hpx502766238/dsh-read-image-plus)
+
 替换 DSH 内置的 `read_image`：一次读取**多张**图片，支持本地路径与 `http(s)` 在线图片；传入 `prompt` 时改用一次独立模型调用做 VQA，**只把文字答案带进上下文**，不附加图片块。
 
 ## 安装

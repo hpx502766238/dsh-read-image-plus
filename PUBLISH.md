@@ -1,5 +1,29 @@
 # 发布记录与流程
 
+## 与 GitHub 仓库的关联
+
+npm 包页面上的仓库链接来自 `package.json` 的 `repository` / `bugs` / `homepage`，这三项已指向 `github.com/hpx502766238/dsh-read-image-plus`；README 顶部还有 npm 版本、下载量、许可证与 GitHub 星标徽章。
+
+更强的一层关联是 **npm trusted publishing（OIDC）**：在 npmjs.com 把包绑定到本仓库的 Actions 工作流后，CI 用一次性 OIDC 令牌发布，不再需要长期 token，也不再需要 WebAuthn 交互；每次发布都会自动附带 provenance 证明，npm 页面显示 “Built and signed on GitHub Actions”，版本来源可核验。
+
+一次性配置（需要你的 npm 账号 2FA，只能你在网页上点）：
+
+1. 打开 `https://www.npmjs.com/package/dsh-read-image-plus/settings` → **Trusted Publisher** → **GitHub Actions**。
+2. 填：Organization/user `hpx502766238`，Repository `dsh-read-image-plus`，Workflow filename `publish.yml`，Environment 留空。
+3. 保存。此后工作流文件只认 `.github/workflows/publish.yml`，改名就要回到这里同步。
+
+之后发布：
+
+```powershell
+# 1. 改 package.json 的 version 并提交
+git commit -am "chore: 0.1.5"
+# 2. 打与 version 完全一致的 tag 并推送，工作流自动测试 + 发布
+git tag v0.1.5
+git push origin main --tags
+```
+
+工作流先跑 `npm test`，再校验 tag 与 `package.json` 的 `version` 一致，最后 `npm publish`。版本号或 tag 对不上会直接失败，不会发出错版本。
+
 ## 已发布
 
 | 版本 | 状态 | 说明 |
@@ -14,7 +38,8 @@
 ## 发布命令
 
 本机 npm 账号开启了 **security key（WebAuthn）2FA**，且 npm 对「绕过 2FA 的 token」限制直接发布，
-所以**每次发布都必须在真实终端里交互完成**（非 TTY 环境拿不到授权链接，npm 会把它脱敏成 `***`）：
+所以**每次发布都必须在真实终端里交互完成**（非 TTY 环境拿不到授权链接，npm 会把它脱敏成 `***`）。
+配好上面的 trusted publishing 之后，本地手动发布只是备用手段：
 
 ```powershell
 cd E:\dsh插件源码\dsh-read-image-plus
