@@ -17,11 +17,20 @@ const PNG = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
 ])
 
+/** Bytes of a JPEG header, used to prove the extension does not win. */
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46])
+
 /** Build a fake host plus the registered tool definition. */
 function mountHost(options = {}) {
   const registered = []
   const streamed = []
   const saved = []
+  const bytes = options.readBytes ?? PNG
+  const chunks = options.chunks ?? [
+    { type: 'reasoning-delta', text: 'thinking' },
+    { type: 'text-delta', text: 'a screenshot of a settings page' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
   const routeInfo = {
     'glm/GLM-5.3': { inputModalities: ['text'] },
     'litellm/Qwen3.8-27B': { inputModalities: ['text', 'image'] },
@@ -35,9 +44,7 @@ function mountHost(options = {}) {
       },
       async *stream(request) {
         streamed.push(request)
-        yield { type: 'reasoning-delta', text: 'thinking' }
-        yield { type: 'text-delta', text: 'a screenshot of a settings page' }
-        yield { type: 'finish', reason: { kind: 'stop' } }
+        for (const chunk of chunks) yield chunk
       },
     },
     fs: {
@@ -45,10 +52,10 @@ function mountHost(options = {}) {
         return { displayPath: source }
       },
       stat() {
-        return { type: 'file' }
+        return options.stat ?? { type: 'file' }
       },
       readBytes() {
-        return PNG
+        return bytes
       },
     },
     attachments: {
@@ -58,7 +65,7 @@ function mountHost(options = {}) {
         maxMessageImageBytes: 20 * 1024 * 1024,
       },
       saveImage({ mediaType, name }) {
-        const ref = { attachmentId: `att-${saved.length}`, mediaType, bytes: PNG.byteLength, width: 1, height: 1, name }
+        const ref = { attachmentId: `att-${saved.length}`, mediaType, bytes: bytes.byteLength, width: 1, height: 1, name }
         saved.push(ref)
         return ref
       },
@@ -105,6 +112,7 @@ function execution(provider, model) {
     },
   }
 }
+
 
 test('a text-only session is told to retry with a prompt when a VQA route exists', async () => {
   const host = mountHost({ config: { vqaProvider: 'litellm', vqaModel: 'Qwen3.8-27B' } })
@@ -183,3 +191,83 @@ test('a prompt still answers through the calling route when no VQA route is conf
   assert.equal(value.mode, 'vqa')
   assert.deepEqual(value.answeredBy, { provider: 'litellm', model: 'Qwen3.8-27B' })
 })
+
+test('the file signature wins over a wrong extension', async () => {
+  // A .png that actually holds JPEG bytes would be stored as image/png by an
+  // extension-trusting reader and then fail to render.
+  const host = mountHost({ config: {}, readBytes: JPEG })
+  const value = await host.definition.execute(
+    { sources: ['C:/work/shot.png'] },
+    execution('litellm', 'Qwen3.8-27B'),
+  )
+  assert.equal(value.images[0].mediaType, 'image/jpeg')
+  assert.equal(host.saved[0].mediaType, 'image/jpeg')
+})
+
+test('a file whose content is not an image is refused even when the extension lies', async () => {
+  const host = mountHost({ config: {}, readBytes: new TextEncoder().encode('<html>nope</html>') })
+  await assert.rejects(
+    host.definition.execute({ sources: ['C:/work/shot.png'] }, execution('litellm', 'Qwen3.8-27B')),
+    (error) => {
+      assert.match(error.message, /not a supported image format/u)
+      assert.match(error.message, /\.png extension claims image\/png/u)
+      return true
+    },
+  )
+  assert.equal(host.saved.length, 0)
+})
+
+test('an error finish without a failure message still reports something actionable', async () => {
+  const host = mountHost({
+    config: { vqaProvider: 'litellm', vqaModel: 'Qwen3.8-27B' },
+    chunks: [{ type: 'finish', reason: { kind: 'error' } }],
+  })
+  await assert.rejects(
+    host.definition.execute(
+      { sources: ['C:/work/shot.png'], prompt: 'what is on screen?' },
+      execution('glm', 'GLM-5.3'),
+    ),
+    (error) => {
+      assert.match(error.message, /cannot answer the prompt: the model route reported an error/u)
+      return true
+    },
+  )
+})
+
+test('a file over the per-image limit is refused before it is read', async () => {
+  const host = mountHost({ config: {}, stat: { type: 'file', size: 64 * 1024 * 1024 } })
+  await assert.rejects(
+    host.definition.execute({ sources: ['C:/work/huge.png'] }, execution('litellm', 'Qwen3.8-27B')),
+    (error) => {
+      assert.match(error.message, /over the deployment's/u)
+      assert.match(error.message, /per-image limit/u)
+      return true
+    },
+  )
+  assert.equal(host.saved.length, 0)
+})
+
+test('a session whose requestHeader throws degrades to the unknown route instead of crashing', async () => {
+  const host = mountHost({ config: { vqaProvider: 'litellm', vqaModel: 'Qwen3.8-27B' } })
+  const throwing = execution('glm', 'GLM-5.3')
+  throwing.agent.session.requestHeader = () => {
+    throw new Error('session not ready')
+  }
+  // The route still resolves from `agent.options`, so the prompt-less call gets
+  // the normal retry-with-prompt refusal instead of crashing on the exception.
+  await assert.rejects(
+    host.definition.execute({ sources: ['C:/work/shot.png'] }, throwing),
+    (error) => {
+      assert.match(error.message, /without a prompt/u)
+      return true
+    },
+  )
+
+  const answered = await host.definition.execute(
+    { sources: ['C:/work/shot.png'], prompt: 'what is on screen?' },
+    throwing,
+  )
+  assert.equal(answered.mode, 'vqa')
+  assert.deepEqual(answered.answeredBy, { provider: 'litellm', model: 'Qwen3.8-27B' })
+})
+

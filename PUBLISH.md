@@ -36,6 +36,7 @@ git push origin main --tags
 | `0.1.2` | 已发布 | 包名、客户端模块 id、`plugins.row.config` 槽位键统一为 `dsh-read-image-plus` |
 | `0.1.3` | 已发布 | 预算截断明确报错并自动提额重试；`vqaMaxTokens` 默认值提到 4096 |
 | `0.1.4` | 已发布（终端手动，无 provenance） | 纯文本会话 + 已配 VQA 路由时，不带 `prompt` 的调用改为提示模型带 `prompt` 重试，不再被自身模型能力直接否掉 |
+| `0.1.5` | 发布中（首个走 GitHub Actions + provenance 的版本） | 代码审计修正：图片格式改按字节签名判定、超大文件前置拒绝、`finish` 缺字段不再抛 `TypeError`、`requestHeader` 异常降级、配置写入加同源校验 |
 
 ## 发布命令
 

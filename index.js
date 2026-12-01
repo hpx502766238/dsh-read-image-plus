@@ -198,7 +198,14 @@ ${value.answer}
 
 /** Current routed provider/model of the calling agent, when it can be resolved. */
 function resolveCallingRoute(exec) {
-  const routed = exec.agent?.session?.requestHeader?.()?.config
+  let routed
+  try {
+    routed = exec.agent?.session?.requestHeader?.()?.config
+  } catch {
+    // A session that cannot describe its current route is "unknown", not a
+    // reason to fail a read that may still work.
+    routed = undefined
+  }
   const provider = routed?.provider ?? exec.agent?.options?.provider
   const model = routed?.model ?? exec.agent?.options?.model
   if (provider === undefined || model === undefined) return undefined
@@ -421,21 +428,31 @@ async function readOneSource(ctx, exec, source, config) {
       + 'read_image accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats',
     )
   }
-  if (declared !== undefined) assertDeploymentAccepts(attachments, declared, source)
   const fs = ctx.get('fs')
   const target = await resolveLocalTarget(ctx, exec, source)
   const info = await fs.stat(target, exec.signal)
   if (info === undefined) throw new Error(`cannot read "${target.displayPath}": not found`)
   if (info.type !== 'file') throw new Error(`cannot read "${target.displayPath}": not a regular file`)
+  // Refuse an oversized file before reading it: a reader that caps silently
+  // would otherwise hand a truncated buffer to the attachment store.
+  if (Number.isFinite(info.size) && info.size > byteCap) {
+    throw new Error(
+      `cannot read "${target.displayPath}": ${info.size} bytes is over the deployment's `
+      + `${byteCap}-byte per-image limit`,
+    )
+  }
   const data = await fs.readBytes(target, exec.signal, byteCap)
-  const mediaType = declared ?? sniffImageMediaType(data)
+  // The signature decides, not the extension: a .png that holds JPEG bytes must
+  // be stored as JPEG, otherwise the renderer gets a mislabelled attachment.
+  const mediaType = sniffImageMediaType(data)
   if (mediaType === undefined) {
     throw new Error(
-      `cannot read "${target.displayPath}": the file content is not a supported image format; `
+      `cannot read "${target.displayPath}": the file content is not a supported image format`
+      + `${declared === undefined ? '' : ` (the ${extension} extension claims ${declared})`}; `
       + 'read_image accepts PNG/JPEG/WebP/GIF',
     )
   }
-  if (declared === undefined) assertDeploymentAccepts(attachments, mediaType, target.displayPath)
+  assertDeploymentAccepts(attachments, mediaType, target.displayPath)
   let ref
   try {
     ref = await attachments.saveImage({ data, mediaType, name: basename(target.displayPath) })
@@ -458,15 +475,21 @@ async function streamAnswer(llm, route, baseRequest, maxTokens) {
   let finishKind = 'none'
   for await (const chunk of llm.stream(request)) {
     seen.set(chunk.type, (seen.get(chunk.type) ?? 0) + 1)
-    if (chunk.type === 'text-delta') deltas += chunk.text
-    else if (chunk.type === 'reasoning-delta') reasoning += chunk.text.length
+    if (chunk.type === 'text-delta') deltas += typeof chunk.text === 'string' ? chunk.text : ''
+    else if (chunk.type === 'reasoning-delta') reasoning += typeof chunk.text === 'string' ? chunk.text.length : 0
     else if (chunk.type === 'block-end' && chunk.block?.type === 'text') blocks.push(chunk.block.text)
     else if (chunk.type === 'finish') {
-      finishKind = chunk.reason?.kind ?? 'unknown'
-      if (chunk.reason.kind === 'error') {
-        throw new Error(`cannot answer the prompt: ${chunk.reason.failure.message}`)
+      const reason = chunk.reason ?? {}
+      finishKind = reason.kind ?? 'unknown'
+      if (reason.kind === 'error') {
+        // The failure payload is provider-supplied; a missing message must not
+        // turn into "Cannot read properties of undefined".
+        const detail = typeof reason.failure?.message === 'string'
+          ? reason.failure.message
+          : 'the model route reported an error without a message'
+        throw new Error(`cannot answer the prompt: ${detail}`)
       }
-      if (chunk.reason.kind === 'aborted') throw new Error('cannot answer the prompt: the call was cancelled')
+      if (reason.kind === 'aborted') throw new Error('cannot answer the prompt: the call was cancelled')
     }
   }
   return {
@@ -786,9 +809,29 @@ async function readJsonRequest(req, limit = 64 * 1024) {
   }
   const text = Buffer.concat(chunks).toString('utf8').trim()
   if (text === '') return {}
-  const parsed = JSON.parse(text)
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error('请求体不是合法的 JSON')
+  }
   if (parsed === null || typeof parsed !== 'object') throw new Error('请求体必须是 JSON 对象')
   return parsed
+}
+
+/**
+ * Whether a request came from this page. A browser sends `Origin` on a
+ * cross-origin POST; a same-origin form POST matches the Host header. Requests
+ * without `Origin` (curl, same-origin GET) are allowed.
+ */
+function isSameOrigin(req) {
+  const origin = req.headers?.origin
+  if (origin === undefined) return true
+  try {
+    return new URL(origin).host === req.headers?.host
+  } catch {
+    return false
+  }
 }
 
 /** Provider/model routes offered to the Settings form, cached briefly. */
@@ -886,6 +929,12 @@ async function handleConfigRequest(editorScope, llmScope, req, res) {
     if (req.method !== 'POST') {
       res.setHeader('allow', 'GET, HEAD, POST')
       sendJson(res, 405, { ok: false, error: '只支持 GET 与 POST' })
+      return
+    }
+    // A cross-origin page must not be able to rewrite this row's config: a
+    // browser labels such a POST with a foreign Origin.
+    if (!isSameOrigin(req)) {
+      sendJson(res, 403, { ok: false, error: '拒绝来自其他站点的配置写入' })
       return
     }
     const body = await readJsonRequest(req)

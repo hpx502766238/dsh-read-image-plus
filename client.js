@@ -123,13 +123,26 @@ window.__ModuleLoader__.load({
     }
 
     async function request(method, body) {
-      const response = await fetch(endpointUrl(), {
-        method,
-        credentials: 'same-origin',
-        headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      })
-      const text = await response.text()
+      // A host that never answers must not leave the form stuck on "读取中…".
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 20_000)
+      let response
+      let text
+      try {
+        response = await fetch(endpointUrl(), {
+          method,
+          credentials: 'same-origin',
+          headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: controller.signal,
+        })
+        text = await response.text()
+      } catch (error) {
+        if (controller.signal.aborted) throw new Error('宿主没有在 20 秒内响应该配置请求')
+        throw error
+      } finally {
+        clearTimeout(timer)
+      }
       let parsed
       try {
         parsed = text === '' ? {} : JSON.parse(text)
