@@ -61,7 +61,7 @@ jobs:
       - name: Publish
         run: |
           set +e
-          npm publish --access public 2>&1 | tee publish.log
+          npm publish --access public --loglevel verbose 2>&1 | tee publish.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             git config user.name 'github-actions[bot]'
