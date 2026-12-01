@@ -73,7 +73,7 @@ const DEFAULT_CONFIG = {
 }
 
 /** Resolve the row config, rejecting values that would silently misbehave. */
-function resolveConfig(raw) {
+export function resolveConfig(raw) {
   const config = { ...DEFAULT_CONFIG, ...(raw !== null && typeof raw === 'object' ? raw : {}) }
   // A Settings form can submit an empty string for an optional route field.
   for (const key of ['vqaProvider', 'vqaModel']) {
@@ -196,38 +196,80 @@ ${value.answer}
 </answer>`
 }
 
-/** Current routed provider/model of the calling agent. */
+/** Current routed provider/model of the calling agent, when it can be resolved. */
 function resolveCallingRoute(exec) {
   const routed = exec.agent?.session?.requestHeader?.()?.config
   const provider = routed?.provider ?? exec.agent?.options?.provider
   const model = routed?.model ?? exec.agent?.options?.model
-  if (provider === undefined || model === undefined) {
-    throw new Error('cannot read images: the current model route could not be resolved')
-  }
+  if (provider === undefined || model === undefined) return undefined
   return { provider, model }
 }
 
-/** Route for the prompt call: the configured override, else the calling route. */
-function resolveVqaRoute(exec, config, callingRoute) {
-  if (config.vqaProvider !== undefined && config.vqaModel !== undefined) {
-    return { provider: config.vqaProvider, model: config.vqaModel }
+/** Whether a route accepts images: `'yes'`, `'no'`, or `'unknown'` when it cannot be probed. */
+async function probeImageCapability(ctx, route) {
+  if (route === undefined) return 'unknown'
+  const llm = ctx.get('llm')
+  if (llm === undefined) return 'unknown'
+  let info
+  try {
+    info = await llm.resolveModelInfo(route.provider, route.model)
+  } catch {
+    // A provider that cannot describe its models is not proof of refusal.
+    return 'unknown'
   }
-  return callingRoute
+  if (info === null || typeof info !== 'object') return 'unknown'
+  if (!Array.isArray(info.inputModalities)) return 'no'
+  return info.inputModalities.includes('image') ? 'yes' : 'no'
 }
 
-/** Require the exact route to declare image input. */
-async function assertImageCapable(ctx, route, displaySource) {
-  const llm = ctx.get('llm')
-  if (llm === undefined) {
-    throw new Error(`cannot read "${displaySource}" as an image: no llm service is mounted`)
+/**
+ * Decide how one call reads its images, without touching any service.
+ *
+ * - a `prompt` always means the one-shot VQA path;
+ * - otherwise the images attach to the calling model, but only when that model
+ *   accepts them: a text-only calling model must retry with a prompt so the
+ *   configured VQA route answers, instead of attaching blocks it cannot receive;
+ * - a calling route whose capability cannot be probed keeps the old behaviour
+ *   (attach and let the runtime report the truth).
+ * @param decision - observed inputs of the call.
+ * @returns the chosen mode plus the reason, including the `retry` mode that the
+ * tool reports back to the model as an actionable refusal.
+ */
+export function selectReadMode(decision) {
+  const prompt = decision?.prompt
+  const calling = decision?.callingCapability ?? 'unknown'
+  const hasVqa = decision?.hasVqaRoute === true
+  if (prompt !== undefined) return { mode: 'vqa', reason: 'prompt-given' }
+  if (calling === 'yes') return { mode: 'attach', reason: 'calling-route-declares-image-input' }
+  if (calling === 'no' && hasVqa) return { mode: 'retry', reason: 'prompt-required-for-vqa' }
+  if (calling === 'unknown') return { mode: 'attach', reason: 'calling-route-capability-unknown' }
+  return { mode: null, reason: 'calling-route-cannot-accept-images' }
+}
+
+/** Explain a call that no route can serve. */
+function describeUnavailableRoute(callingRoute) {
+  if (callingRoute === undefined) {
+    return 'cannot read images: the current model route could not be resolved. '
+      + 'Configure config.vqaProvider/config.vqaModel so a vision model can read them'
   }
-  const info = await llm.resolveModelInfo(route.provider, route.model)
-  if (info.inputModalities === undefined || !info.inputModalities.includes('image')) {
-    throw new Error(
-      `cannot read "${displaySource}" as an image: model "${route.model}" does not declare image input; `
-      + 'switch to an image-capable model or configure config.vqaProvider/config.vqaModel',
-    )
-  }
+  return `cannot read images: model "${callingRoute.model}" does not declare image input, `
+    + 'and no VQA route is configured. Switch the session to an image-capable model, or set '
+    + 'config.vqaProvider/config.vqaModel (插件 → 已安装 → 增强读图 → 配置) '
+    + 'so a vision model reads the images and only the text answer enters the conversation'
+}
+
+/**
+ * Tell the model to retry the same read with a `prompt`, naming the route that
+ * will answer it. This refusal is the whole point: the calling model cannot see
+ * image blocks, so it has to ask a question instead of silently getting text
+ * nobody chose.
+ */
+function describePromptRetry(callingRoute, vqaRoute) {
+  const via = vqaRoute === undefined ? 'the configured VQA route' : `${vqaRoute.provider}/${vqaRoute.model}`
+  return `cannot read images without a prompt: model "${callingRoute.model}" does not declare image input, `
+    + 'so image blocks would never reach you. Call read_image again with the same sources plus a "prompt" '
+    + `describing what you need from the image(s); ${via} answers it in a separate call and only that `
+    + 'text answer enters the conversation'
 }
 
 /** Resolve one local path in the session's current directory. */
@@ -498,6 +540,9 @@ function buildDefinition(ctx, config) {
     name: TOOL_NAME,
     description: 'Read one or more images and return them to the conversation, '
       + 'or answer a prompt about them without attaching the images. '
+      + 'The calling model must accept image input to see attached images; when it does not, '
+      + 'pass a prompt so the configured VQA route answers in a separate vision call and only '
+      + 'that text answer enters the conversation. '
       + 'Each source is a local path or an http(s) URL. Large images are downscaled automatically; '
       + 'do not install image libraries or create thumbnails to inspect an image.',
     parameters: {
@@ -553,6 +598,16 @@ function buildDefinition(ctx, config) {
           },
           answer: { type: 'string' },
           prompt: { type: 'string' },
+          mode: { type: 'string', enum: ['attach', 'vqa'] },
+          answeredBy: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['provider', 'model'],
+            properties: {
+              provider: { type: 'string' },
+              model: { type: 'string' },
+            },
+          },
         },
       },
       render(_args, value) {
@@ -592,8 +647,37 @@ function buildDefinition(ctx, config) {
         : undefined
 
       const callingRoute = resolveCallingRoute(exec)
-      const vqaRoute = requestedPrompt === undefined ? undefined : resolveVqaRoute(exec, config, callingRoute)
-      await assertImageCapable(ctx, vqaRoute ?? callingRoute, trimmed.join(', '))
+      const configuredVqa = config.vqaProvider !== undefined && config.vqaModel !== undefined
+      const vqaRoute = configuredVqa
+        ? { provider: config.vqaProvider, model: config.vqaModel }
+        : callingRoute
+      const callingCapability = await probeImageCapability(ctx, callingRoute)
+      const decision = selectReadMode({
+        prompt: requestedPrompt,
+        callingCapability,
+        hasVqaRoute: configuredVqa,
+      })
+      if (decision.mode === null) throw new Error(describeUnavailableRoute(callingRoute))
+      if (decision.mode === 'retry') throw new Error(describePromptRetry(callingRoute, vqaRoute))
+
+      const usesVqa = decision.mode === 'vqa'
+      if (usesVqa && vqaRoute === undefined) throw new Error(describeUnavailableRoute(callingRoute))
+      // A configured route is trusted: the model directory can lag behind what a
+      // provider really serves (hand-typed ids, custom gateways), so a missing
+      // declaration must not block a route the user chose explicitly. The
+      // calling route used implicitly still has to prove it accepts images.
+      const sameRoute = vqaRoute !== undefined && callingRoute !== undefined
+        && vqaRoute.provider === callingRoute.provider && vqaRoute.model === callingRoute.model
+      const answerCapability = usesVqa
+        ? (sameRoute ? callingCapability : await probeImageCapability(ctx, vqaRoute))
+        : undefined
+      if (decision.mode === 'vqa' && !configuredVqa && answerCapability === 'no') {
+        throw new Error(
+          `cannot read "${trimmed.join(', ')}" as an image: model "${vqaRoute.model}" does not declare `
+          + 'image input; switch to an image-capable model or configure '
+          + 'config.vqaProvider/config.vqaModel',
+        )
+      }
 
       const images = []
       for (const source of trimmed) {
@@ -607,9 +691,27 @@ function buildDefinition(ctx, config) {
           + `${attachments.imageLimits.maxMessageImageBytes}-byte message limit; read fewer or smaller images`,
         )
       }
-      if (requestedPrompt === undefined) return { images }
-      const answer = await answerPrompt(ctx, exec, vqaRoute, images, requestedPrompt, config)
-      return { images, answer, prompt: requestedPrompt }
+      if (!usesVqa) return { images, mode: 'attach' }
+      let answer
+      try {
+        answer = await answerPrompt(ctx, exec, vqaRoute, images, requestedPrompt, config)
+      } catch (error) {
+        if (answerCapability === 'no') {
+          throw new Error(
+            `${error instanceof Error ? error.message : String(error)}`
+            + `（${vqaRoute.provider}/${vqaRoute.model} 未声明图片输入，但配置里指定了它；`
+            + '请确认该路由确实能收图，或改选一个声明图片输入的模型）',
+          )
+        }
+        throw error
+      }
+      return {
+        images,
+        answer,
+        prompt: requestedPrompt,
+        mode: 'vqa',
+        answeredBy: { provider: vqaRoute.provider, model: vqaRoute.model },
+      }
     },
     presentCall(args) {
       const sources = args?.sources

@@ -32,6 +32,16 @@ read_image({ sources: ["D:/shots/ui.png", "https://example.com/chart.png"] })
 read_image({ sources: ["D:/shots/a.png", "D:/shots/b.png"], prompt: "这两张图有哪些差异？" })
 ```
 
+### 纯文本会话里怎么读图
+
+会话模型不接收图片（例如纯文本的 GLM 路由）而这里又配了 VQA 路由时，**不传 `prompt`** 的调用会返回一条可执行的拒绝，点名会话模型与将要作答的 VQA 路由，让模型**带上 `prompt` 重新调用**；重试后由 VQA 路由作答，只把文字答案带进上下文。插件不会替你自动回退——问什么由模型自己决定。
+
+```text
+cannot read images without a prompt: model "GLM-5.3" does not declare image input, so image
+blocks would never reach you. Call read_image again with the same sources plus a "prompt" …
+litellm/Qwen3.8-27B answers it in a separate call and only that text answer enters the conversation
+```
+
 ## 配置
 
 设置 → 插件 → 已安装 → 增强读图 → 该行的配置入口。表单会：

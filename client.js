@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
         key: 'vqaMaxTokens',
         label: 'VQA 最大输出 token',
         type: 'number',
-        hint: 'prompt 回答的输出上限，默认 1024。',
+        hint: 'prompt 回答的输出上限，默认 4096（含模型思考消耗的 token）。',
       },
       {
         key: 'vqaSystem',
@@ -57,9 +57,6 @@ window.__ModuleLoader__.load({
         hint: 'prompt 模式一次性调用的 system 提示词。',
       },
     ]
-
-    const NUMBER_KEYS = new Set(FIELDS.filter(field => field.type === 'number').map(field => field.key))
-    const TEXT_KEYS = new Set(FIELDS.filter(field => field.type === 'text').map(field => field.key))
 
     const styles = {
       section: {

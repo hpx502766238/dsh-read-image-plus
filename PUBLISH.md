@@ -7,7 +7,9 @@
 | `0.0.0-stage` | npm 占位 | npm staged publishing 在首次发布审核期自动创建的占位版本 |
 | `0.1.0` | **已废弃** | `package.json` / `cordis.patch.yml` 含 UTF-8 BOM，DSH 安装校验报 `Unexpected token '﻿'` |
 | `0.1.1` | 已提交（staged 审核） | 修掉 BOM，但 `client.js` 仍用旧包名 `@local/…` 注册表单槽位，配置表单不会出现 |
-| `0.1.2` | 当前版本 | 包名、客户端模块 id、`plugins.row.config` 槽位键统一为 `dsh-read-image-plus` |
+| `0.1.2` | 已发布 | 包名、客户端模块 id、`plugins.row.config` 槽位键统一为 `dsh-read-image-plus` |
+| `0.1.3` | 已发布 | 预算截断明确报错并自动提额重试；`vqaMaxTokens` 默认值提到 4096 |
+| `0.1.4` | 待发布 | 纯文本会话 + 已配 VQA 路由时，不带 `prompt` 的调用改为提示模型带 `prompt` 重试，不再被自身模型能力直接否掉 |
 
 ## 发布命令
 
@@ -15,7 +17,7 @@
 所以**每次发布都必须在真实终端里交互完成**（非 TTY 环境拿不到授权链接，npm 会把它脱敏成 `***`）：
 
 ```powershell
-cd C:\Users\MrHPX\dsh-plugins\read-image-plus
+cd E:\dsh插件源码\dsh-read-image-plus
 npm publish --userconfig="$env:TEMP\dsh-npmrc-publish" --registry=https://registry.npmjs.org/
 ```
 
@@ -31,6 +33,7 @@ token 发布即不再要求一次性验证。
 node --check index.js
 node --check client.js
 node --check vendor/schemastery.mjs
+npm test
 npm pack --dry-run --registry=https://registry.npmjs.org/
 ```
 
