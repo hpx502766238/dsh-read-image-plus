@@ -306,6 +306,16 @@ async function resolveLocalTarget(ctx, exec, source) {
 /** Read a response body without ever buffering more than the remote cap. */
 async function readBoundedBody(response, maxBytes, href) {
   if (response.body === null || typeof response.body.getReader !== 'function') {
+    // No readable stream: the body can only be buffered whole, so an undeclared
+    // size would defeat the cap. Every supported runtime streams fetch bodies;
+    // this branch exists for hand-built `Response` objects only.
+    const declared = Number(response.headers.get('content-length'))
+    if (!Number.isFinite(declared)) {
+      throw new Error(`cannot fetch "${href}": the runtime cannot stream this response body`)
+    }
+    if (declared > maxBytes) {
+      throw new Error(`cannot fetch "${href}": the response is over the ${maxBytes}-byte remote limit`)
+    }
     const data = new Uint8Array(await response.arrayBuffer())
     if (data.byteLength > maxBytes) {
       throw new Error(`cannot fetch "${href}": the response is over the ${maxBytes}-byte remote limit`)

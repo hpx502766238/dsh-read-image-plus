@@ -338,6 +338,49 @@ test('a session whose requestHeader throws degrades to the unknown route instead
   assert.deepEqual(answered.answeredBy, { provider: 'litellm', model: 'Qwen3.8-27B' })
 })
 
+test('a remote image is downloaded, sniffed, and named after its URL', async () => {
+  const host = mountHost({ config: {} })
+  const previous = globalThis.fetch
+  globalThis.fetch = async () => new Response(PNG, {
+    headers: { 'content-type': 'image/png', 'content-length': String(PNG.byteLength) },
+  })
+  try {
+    const value = await host.definition.execute(
+      { sources: ['https://example.test/shots/ui%20copy.png'] },
+      execution('litellm', 'Qwen3.8-27B'),
+    )
+    assert.equal(value.mode, 'attach')
+    assert.equal(value.images[0].mediaType, 'image/png')
+    assert.equal(value.images[0].name, 'ui copy.png')
+    assert.equal(host.saved.length, 1)
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test('a remote response over the byte cap is refused from its declared length', async () => {
+  const host = mountHost({ config: { maxUrlBytes: 8 } })
+  const previous = globalThis.fetch
+  globalThis.fetch = async () => new Response(PNG, {
+    headers: { 'content-type': 'image/png', 'content-length': String(PNG.byteLength) },
+  })
+  try {
+    await assert.rejects(
+      host.definition.execute(
+        { sources: ['https://example.test/big.png'] },
+        execution('litellm', 'Qwen3.8-27B'),
+      ),
+      (error) => {
+        assert.match(error.message, /over the 8-byte remote limit/u)
+        return true
+      },
+    )
+    assert.equal(host.saved.length, 0)
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
 test('the settings route registers on the authenticated connection channel, not a raw web route', async () => {
   const host = mountHost({ config: {} })
   assert.equal(host.routes.length, 1)
