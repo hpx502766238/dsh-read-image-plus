@@ -29,7 +29,7 @@ git push origin main --tags
 
 注意：**已经存在于 registry 的版本号不能再发一次**。`v0.1.4` 那次工作流失败就是这个原因——0.1.4 先由终端手动发布（registry 时间 08:31Z，与本地产物字节一致），两分钟后的 tag 构建再发同版本号，`npm publish` 两秒内以 403 拒绝。看到 `Publish` 步骤秒失败先查 `npm view dsh-read-image-plus versions`，别急着怀疑 trusted publisher 配置。
 
-`v0.1.5` 那次失败是另一回事：测试与 tag 校验都通过，`Publish` 步骤先成功用 OIDC 换到令牌、签好 provenance，PUT 时才被拒（`OIDC permission denied for this action`）——原因是 trusted publisher 的 allowed actions 只放了 stage publish，见上文第 3 条。
+`v0.1.5` 那次失败是另一回事：测试与 tag 校验都通过，`Publish` 步骤先成功用 OIDC 换到令牌、签好 provenance，PUT 时才被拒（`OIDC permission denied for this action`）——原因是 trusted publisher 的 allowed actions 只放了 stage publish，见上文第 3 条。勾上 `npm publish` 之后把 tag 重新指到同一提交再推一次，run 46623628829 全绿，registry 里 `0.1.5` 的 `_npmUser` 是 `GitHub Actions`（`npm-oidc-no-reply@github.com`）、带 slsa provenance，`dist.shasum` 与 CI 日志里的 `6c8cbfcf…` 一致，`latest` 已指向 0.1.5。
 
 ## 诊断 CI 失败（无法读取 Actions 日志时）
 
@@ -51,7 +51,7 @@ git push origin --delete ci-publish-log
 | `0.1.2` | 已发布 | 包名、客户端模块 id、`plugins.row.config` 槽位键统一为 `dsh-read-image-plus` |
 | `0.1.3` | 已发布 | 预算截断明确报错并自动提额重试；`vqaMaxTokens` 默认值提到 4096 |
 | `0.1.4` | 已发布（终端手动，无 provenance） | 纯文本会话 + 已配 VQA 路由时，不带 `prompt` 的调用改为提示模型带 `prompt` 重试，不再被自身模型能力直接否掉 |
-| `0.1.5` | 发布中（首个走 GitHub Actions + provenance 的版本） | 代码审计修正：图片格式改按字节签名判定、超大文件前置拒绝、`finish` 缺字段不再抛 `TypeError`、`requestHeader` 异常降级、配置写入加同源校验 |
+| `0.1.5` | 已发布（GitHub Actions + provenance，run 46623628829） | 代码审计修正：图片格式改按字节签名判定、超大文件前置拒绝、`finish` 缺字段不再抛 `TypeError`、`requestHeader` 异常降级、配置写入加同源校验。首个全自动发布，`dist.attestations.provenance` 为 slsa v1 |
 
 ## 发布命令
 
