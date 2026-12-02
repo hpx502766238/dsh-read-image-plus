@@ -52,6 +52,7 @@ git push origin --delete ci-publish-log
 | `0.1.3` | 已发布 | 预算截断明确报错并自动提额重试；`vqaMaxTokens` 默认值提到 4096 |
 | `0.1.4` | 已发布（终端手动，无 provenance） | 纯文本会话 + 已配 VQA 路由时，不带 `prompt` 的调用改为提示模型带 `prompt` 重试，不再被自身模型能力直接否掉 |
 | `0.1.5` | 已发布（GitHub Actions + provenance，run 46623628829） | 代码审计修正：图片格式改按字节签名判定、超大文件前置拒绝、`finish` 缺字段不再抛 `TypeError`、`requestHeader` 异常降级、配置写入加同源校验。首个全自动发布，`dist.attestations.provenance` 为 slsa v1 |
+| `0.1.6` | 已提交（tag `v0.1.6` 触发 CI） | 第二轮审计：设置路由改挂 `connection.fetch.register`，由宿主 `/api` 会话准入鉴权（原 exact 路由会绕过 `connection.admit`，同网段客户端也能改配置）；`Config` 加上下限、表单按同一上限校验；能力探测带上 `exec.signal`；已取消的调用不再发起下载；Agent 销毁时释放 per-agent effect；保存成功的提示不再被重新读取覆盖；到达提额上限时不再谎报「已提额」；`docs/DETAIL.md` 的 401 说法改为真实的会话准入 |
 
 ## 发布命令
 

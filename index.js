@@ -17,6 +17,12 @@ export const name = 'read-image-plus'
 /** Services required to register anything at all. */
 export const inject = ['tools']
 
+/** Hard ceiling for one prompt answer's output budget (form and config alike). */
+const VQA_TOKEN_CEILING = 131_072
+
+/** Hard ceiling for the automatic budget escalation after a reasoning-only truncation. */
+const VQA_RETRY_CEILING = 8192
+
 /**
  * Settings form for the row config, resolved through the local shim that
  * re-exports the harness copy of schemastery. `undefined` (shim found no copy)
@@ -25,17 +31,20 @@ export const inject = ['tools']
  * bypass the form.
  */
 export const Config = z === undefined ? undefined : z.object({
-  maxImages: z.number().default(8)
+  // `natural()` keeps these integers at edit time: `apply` still re-validates,
+  // because a patch file can bypass the form, but a typo must fail in Settings
+  // instead of failing the whole plugin load later.
+  maxImages: z.natural().min(1).max(64).default(8)
     .description('单次调用最多读取的图片数量'),
-  maxUrlBytes: z.number().default(20 * 1024 * 1024)
+  maxUrlBytes: z.natural().min(1).max(1024 * 1024 * 1024).default(20 * 1024 * 1024)
     .description('在线图片的响应字节上限，超过即中止下载'),
-  fetchTimeoutMs: z.number().default(30_000)
+  fetchTimeoutMs: z.natural().min(1).max(600_000).default(30_000)
     .description('单个在线图片请求的超时毫秒数'),
   vqaProvider: z.string()
     .description('prompt 模式使用的 provider；留空沿用当前模型路由'),
   vqaModel: z.string()
     .description('prompt 模式使用的 model；留空沿用当前模型路由'),
-  vqaMaxTokens: z.number().default(4096)
+  vqaMaxTokens: z.natural().min(1).max(VQA_TOKEN_CEILING).default(4096)
     .description('prompt 回答的输出预算（含模型思考消耗的 token）；推理型模型建议 4096 以上'),
   vqaSystem: z.string()
     .default('You answer questions about the provided image or images. '
@@ -213,13 +222,15 @@ function resolveCallingRoute(exec) {
 }
 
 /** Whether a route accepts images: `'yes'`, `'no'`, or `'unknown'` when it cannot be probed. */
-async function probeImageCapability(ctx, route) {
+async function probeImageCapability(ctx, route, signal) {
   if (route === undefined) return 'unknown'
   const llm = ctx.get('llm')
   if (llm === undefined) return 'unknown'
   let info
   try {
-    info = await llm.resolveModelInfo(route.provider, route.model)
+    // The probe is asynchronous provider metadata lookup, so it observes the
+    // call's cancellation like every other await in this tool.
+    info = await llm.resolveModelInfo(route.provider, route.model, signal)
   } catch {
     // A provider that cannot describe its models is not proof of refusal.
     return 'unknown'
@@ -340,6 +351,11 @@ async function fetchRemoteImage(ctx, exec, source, config) {
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error(`cannot read "${source}": only http and https image URLs are supported`)
+  }
+  // An already-cancelled call must not start a request: `abort` has fired before
+  // the listener below exists, so nothing would ever stop the download.
+  if (exec.signal?.aborted === true) {
+    throw new Error(`cannot fetch "${url.href}": the call was cancelled`)
   }
   if (typeof globalThis.fetch !== 'function') {
     throw new Error('cannot read a remote image: this runtime has no fetch implementation')
@@ -462,9 +478,6 @@ async function readOneSource(ctx, exec, source, config) {
   return imageRecord(target.displayPath, ref)
 }
 
-/** Hard ceiling for the automatic budget escalation after a reasoning-only truncation. */
-const VQA_RETRY_CEILING = 8192
-
 /** One streaming attempt: collect visible text plus the evidence needed to explain an empty answer. */
 async function streamAnswer(llm, route, baseRequest, maxTokens) {
   const request = { ...baseRequest, maxTokens }
@@ -507,8 +520,13 @@ function describeEmptyAnswer(attempt, configuredTokens) {
   const stats = `finish=${attempt.finishKind}, 推理字符=${attempt.reasoning}, `
     + `文本块=${attempt.blocks}, 分块类型=${attempt.chunkTypes.join('/') || 'none'}`
   if (attempt.finishKind === 'max-tokens') {
+    // The retry only happens when it can actually raise the budget; at the
+    // ceiling the message must not claim an escalation that never ran.
+    const escalation = attempt.maxTokens > configuredTokens
+      ? `已自动把预算从 ${configuredTokens} 提升到 ${attempt.maxTokens} 仍未写出正文。`
+      : `已达自动升级上限 ${attempt.maxTokens}，未再提升预算。`
     return 'cannot answer the prompt: 模型在写出正文前用完了输出预算（max-tokens 截断，推理内容已消耗 '
-      + `${attempt.reasoning} 字符）；已自动把预算从 ${configuredTokens} 提升到 ${attempt.maxTokens} 仍未写出正文。`
+      + `${attempt.reasoning} 字符）；${escalation}`
       + '请提高「VQA 最大输出 token」（建议 ≥ 4096），或把 VQA 路由换到非推理模型。'
       + `（${stats}）`
   }
@@ -674,7 +692,7 @@ function buildDefinition(ctx, config) {
       const vqaRoute = configuredVqa
         ? { provider: config.vqaProvider, model: config.vqaModel }
         : callingRoute
-      const callingCapability = await probeImageCapability(ctx, callingRoute)
+      const callingCapability = await probeImageCapability(ctx, callingRoute, exec.signal)
       const decision = selectReadMode({
         prompt: requestedPrompt,
         callingCapability,
@@ -692,7 +710,7 @@ function buildDefinition(ctx, config) {
       const sameRoute = vqaRoute !== undefined && callingRoute !== undefined
         && vqaRoute.provider === callingRoute.provider && vqaRoute.model === callingRoute.model
       const answerCapability = usesVqa
-        ? (sameRoute ? callingCapability : await probeImageCapability(ctx, vqaRoute))
+        ? (sameRoute ? callingCapability : await probeImageCapability(ctx, vqaRoute, exec.signal))
         : undefined
       if (decision.mode === 'vqa' && !configuredVqa && answerCapability === 'no') {
         throw new Error(
@@ -790,48 +808,23 @@ const CONFIG_FORM_KEYS = [
 /** Form keys that must stay positive integers. */
 const NUMERIC_FORM_KEYS = new Set(['maxImages', 'maxUrlBytes', 'fetchTimeoutMs', 'vqaMaxTokens'])
 
-/** Answer one Settings request with JSON. */
-function sendJson(res, status, body) {
-  res.statusCode = status
-  res.setHeader('content-type', 'application/json; charset=utf-8')
-  res.setHeader('cache-control', 'no-store')
-  res.end(JSON.stringify(body))
+/** Upper bound per numeric form key: the form must not persist a value `apply` would reject. */
+const NUMERIC_FORM_CEILINGS = {
+  maxImages: 64,
+  maxUrlBytes: 1024 * 1024 * 1024,
+  fetchTimeoutMs: 600_000,
+  vqaMaxTokens: VQA_TOKEN_CEILING,
 }
 
-/** Read a small JSON request body. */
-async function readJsonRequest(req, limit = 64 * 1024) {
-  const chunks = []
-  let size = 0
-  for await (const chunk of req) {
-    size += chunk.length
-    if (size > limit) throw new Error('请求体过大')
-    chunks.push(chunk)
-  }
-  const text = Buffer.concat(chunks).toString('utf8').trim()
-  if (text === '') return {}
-  let parsed
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    throw new Error('请求体不是合法的 JSON')
-  }
-  if (parsed === null || typeof parsed !== 'object') throw new Error('请求体必须是 JSON 对象')
-  return parsed
-}
-
-/**
- * Whether a request came from this page. A browser sends `Origin` on a
- * cross-origin POST; a same-origin form POST matches the Host header. Requests
- * without `Origin` (curl, same-origin GET) are allowed.
- */
-function isSameOrigin(req) {
-  const origin = req.headers?.origin
-  if (origin === undefined) return true
-  try {
-    return new URL(origin).host === req.headers?.host
-  } catch {
-    return false
-  }
+/** Answer one Settings request with JSON on the shared Fetch channel. */
+function jsonResponse(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  })
 }
 
 /** Provider/model routes offered to the Settings form, cached briefly. */
@@ -901,16 +894,27 @@ function locateConfigEditor(scope) {
   return { editor, entry }
 }
 
-/** Serve GET (read) and POST (write) for the row config. */
-async function handleConfigRequest(editorScope, llmScope, req, res) {
+/**
+ * Serve GET (read) and POST (write) for the row config.
+ *
+ * This handler only ever runs on the Connection service's shared `/api`
+ * channel, which admits the request with the deployment's browser-session
+ * policy before dispatch: a second client on the same network reaches neither
+ * this row's config nor its provider list. Writing therefore needs no
+ * hand-rolled origin check, and the body arrives already buffered.
+ * @param editorScope - a context that injected the `configEditor` service.
+ * @param llmScope - a context that injected the `llm` service.
+ * @param request - the admitted Fetch request.
+ * @returns the JSON response the Settings form reads.
+ */
+async function serveConfigRequest(editorScope, llmScope, request) {
   try {
     const located = locateConfigEditor(editorScope)
     if (located === undefined) {
-      sendJson(res, 503, { ok: false, error: '此 profile 没有可用的配置编辑器' })
-      return
+      return jsonResponse(503, { ok: false, error: '此 profile 没有可用的配置编辑器' })
     }
     const { editor, entry } = located
-    if (req.method === 'GET' || req.method === 'HEAD') {
+    if (request.method === 'GET' || request.method === 'HEAD') {
       const row = editor.configuration().find(item => item?.entry === entry
         || String(item?.entry?.id ?? '') === String(entry.id))
       let routes = []
@@ -919,25 +923,24 @@ async function handleConfigRequest(editorScope, llmScope, req, res) {
       } catch {
         routes = []
       }
-      sendJson(res, 200, {
+      return jsonResponse(200, {
         ok: true,
         value: { ...(row?.inherited ?? {}), ...(row?.override ?? {}) },
         routes,
       })
-      return
     }
-    if (req.method !== 'POST') {
-      res.setHeader('allow', 'GET, HEAD, POST')
-      sendJson(res, 405, { ok: false, error: '只支持 GET 与 POST' })
-      return
+    if (request.method !== 'POST') {
+      return jsonResponse(405, { ok: false, error: '只支持 GET 与 POST' })
     }
-    // A cross-origin page must not be able to rewrite this row's config: a
-    // browser labels such a POST with a foreign Origin.
-    if (!isSameOrigin(req)) {
-      sendJson(res, 403, { ok: false, error: '拒绝来自其他站点的配置写入' })
-      return
+    let body
+    try {
+      body = await request.json()
+    } catch {
+      return jsonResponse(400, { ok: false, error: '请求体不是合法的 JSON' })
     }
-    const body = await readJsonRequest(req)
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return jsonResponse(400, { ok: false, error: '请求体必须是 JSON 对象' })
+    }
     const invalid = []
     await editor.edit(entry, (current) => {
       const next = { ...current }
@@ -951,8 +954,9 @@ async function handleConfigRequest(editorScope, llmScope, req, res) {
         }
         if (NUMERIC_FORM_KEYS.has(key)) {
           const parsed = typeof value === 'number' ? value : Number(value)
-          if (!Number.isInteger(parsed) || parsed < 1) {
-            invalid.push(`${key} 需要正整数`)
+          const ceiling = NUMERIC_FORM_CEILINGS[key]
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > ceiling) {
+            invalid.push(`${key} 需要 1 到 ${ceiling} 之间的整数`)
             continue
           }
           next[key] = parsed
@@ -973,9 +977,9 @@ async function handleConfigRequest(editorScope, llmScope, req, res) {
       }
       return next
     })
-    sendJson(res, 200, { ok: true })
+    return jsonResponse(200, { ok: true })
   } catch (error) {
-    sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+    return jsonResponse(400, { ok: false, error: error instanceof Error ? error.message : String(error) })
   }
 }
 
@@ -989,25 +993,33 @@ async function handleConfigRequest(editorScope, llmScope, req, res) {
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
   const definition = buildDefinition(ctx, config)
-  const shadowed = new Map()
+  const shadows = new Map()
   let attached = 0
 
   const attach = (agent) => {
     const id = agent?.id
     if (id === undefined || agent.ctx === undefined) return
-    if (shadowed.has(id)) return
+    if (shadows.has(id)) return
     const dispose = shadowInAgentScope(ctx, agent.ctx, definition)
     if (dispose === undefined) return
-    shadowed.set(id, dispose)
-    attached += 1
-    ctx.effect(() => () => {
-      shadowed.delete(id)
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      shadows.delete(id)
       try {
         dispose()
       } catch {
         // The Agent scope may already have released this registration.
       }
-    }, 'read-image-plus: read_image shadow')
+    }
+    const entry = { release, off: undefined }
+    shadows.set(id, entry)
+    // One effect per live Agent, released together with that Agent: a resumed
+    // session reuses its id, and an effect that outlived its Agent would pile up
+    // on this plugin's context for as long as the Host runs.
+    entry.off = ctx.effect(() => release, 'read-image-plus: read_image shadow')
+    attached += 1
   }
 
   const agents = ctx.get('agents')
@@ -1027,10 +1039,18 @@ export function apply(ctx, rawConfig) {
     }
   })
 
-  // A resumed session reuses its id, so a disposed Agent must not block re-attachment.
+  // A resumed session reuses its id, so a disposed Agent must release both its
+  // tool shadow and the effect that owns it, letting re-attachment start clean.
   ctx.on('agent/disposed', (payload) => {
     const id = payload?.agent?.id
-    if (id !== undefined) shadowed.delete(id)
+    const entry = id === undefined ? undefined : shadows.get(id)
+    if (entry === undefined) return
+    try {
+      entry.off?.()
+    } catch (error) {
+      ctx.logger?.warn?.(`read-image-plus: cannot release a disposed agent: ${String(error)}`)
+    }
+    entry.release()
   })
 
   ctx.logger?.info?.(`read-image-plus: replaced ${TOOL_NAME} for ${attached} live agent(s)`)
@@ -1053,17 +1073,21 @@ export function apply(ctx, rawConfig) {
     }, 'read-image-plus: llm scope')
   })
 
-  // The Settings form writes through this route. Waiting for the service keeps
-  // the plugin loadable in profiles without a web carrier (CLI), where the row
-  // simply keeps its file-based config.
-  ctx.inject(['webServer'], (web) => {
-    web.effect(
-      () => web.get('webServer').register({
-        kind: 'exact',
+  // The Settings form reads and writes through this route. It lives on the
+  // Connection service's shared `/api` channel rather than on a raw `webServer`
+  // route: the host matches an exact route before the `/api` prefix that carries
+  // browser-session admission, so a raw exact route would be reachable by any
+  // client that can open a socket to this deployment. Requests that reach this
+  // handler have already been authenticated.
+  // Waiting for the service keeps the plugin loadable in profiles without a web
+  // carrier (CLI), where the row simply keeps its file-based config.
+  ctx.inject(['connection'], (scope) => {
+    scope.effect(
+      () => scope.get('connection').fetch.register({
         path: CONFIG_ROUTE,
-        handler: (req, res) => {
-          void handleConfigRequest(editorScope, llmScope, req, res)
-        },
+        methods: ['GET', 'POST'],
+        requestBody: 'buffered',
+        fetch: request => serveConfigRequest(editorScope, llmScope, request),
       }),
       'read-image-plus: settings route',
     )

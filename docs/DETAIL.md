@@ -22,7 +22,9 @@ read_image({ sources: ["https://example.com/chart.png", "D:/shots/ui.png"], prom
 
 在设置里改该行的配置（插件 → 已安装 → 增强读图 → 该行的配置入口），或改本 bundle 的 `cordis.patch.yml`。两条路径都需要插件重新加载后生效；在设置里保存会自行重启该行，不必重启应用。
 
-表单由 `client.js` 提供，它把 `plugins.row.config` 注册在键 `dsh-read-image-plus#read-image-plus` 上。DSH 没有通用的 schema 驱动表单渲染器，所以没有客户端注册的行根本不会出现配置入口。表单通过宿主路由 `api/read-image-plus/config` 读写配置，落盘走 `configEditor` 服务；该路由对页面同源会话之外的客户端返回 401，因此只有页面会访问它。
+表单由 `client.js` 提供，它把 `plugins.row.config` 注册在键 `dsh-read-image-plus#read-image-plus` 上。DSH 没有通用的 schema 驱动表单渲染器，所以没有客户端注册的行根本不会出现配置入口。表单通过 `/api/read-image-plus/config` 读写配置，落盘走 `configEditor` 服务。
+
+该路由注册在宿主的 Connection 服务上（`connection.fetch.register`），因此和 `/api` 下的其他路由一样先经过宿主的浏览器会话准入：只有持有本部署会话的页面能读写这一行的配置和 provider 目录。插件不再自己判断 `Origin`，也不用自己解析请求体——未通过准入的请求在到达处理器之前就被宿主拒绝。写出的数值还会按 schema 的上限校验（如 `maxImages` 1–64、`vqaMaxTokens` ≤ 131072），避免表单存下 `apply()` 会拒绝的值。
 
 `vqaProvider` 与 `vqaModel` 是选择器而非文本框：表单向宿主的 `llm` 服务要 `listProviders()` 与 `listModels(provider)`，直接把这份实时目录作为选项。两个列表都只保留声明了图片输入的路由，因为 VQA 调用必须发送图片。没有任何图片模型的路由仍会以灰显项出现，把「缺失」讲清楚而不是隐藏；已注册但没列出模型、或已不在本机注册的 provider，其 model 退化为手填输入框，保证这对值还能编辑。目录读取失败时退化为两个文本框。
 

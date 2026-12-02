@@ -8,10 +8,12 @@
  * the row.
  *
  * Reading and writing the row config goes through the Host route this plugin
- * registers at `api/read-image-plus/config`, which persists through the
+ * registers at `/api/read-image-plus/config`, which persists through the
  * `configEditor` service and also reports the provider routes the Host's `llm`
  * service currently serves, so the VQA route is picked from real options
- * instead of typed by hand.
+ * instead of typed by hand. The route is an absolute path: the page can be
+ * served under any prefix, and only `/api/...` reaches the Host's authenticated
+ * channel.
  */
 
 window.__ModuleLoader__.load({
@@ -22,7 +24,7 @@ window.__ModuleLoader__.load({
 
     const PACKAGE_NAME = 'dsh-read-image-plus'
     const ROW_ID = 'read-image-plus'
-    const ENDPOINT = 'api/read-image-plus/config'
+    const ENDPOINT = '/api/read-image-plus/config'
 
     /** Plain fields rendered above the route pickers. */
     const FIELDS = [
@@ -371,8 +373,10 @@ window.__ModuleLoader__.load({
           setDraft(toDraft(result.value))
           setRoutes(Array.isArray(result.routes) ? result.routes : [])
           setStatus({ kind: 'idle', text: '' })
+          return true
         } catch (error) {
           setStatus({ kind: 'error', text: `读取失败：${error.message}` })
+          return false
         }
       }, [])
 
@@ -391,8 +395,12 @@ window.__ModuleLoader__.load({
         try {
           const payload = toPayload(draft ?? {})
           await request('POST', payload)
-          setStatus({ kind: 'ok', text: '已保存。配置变更会重启本插件，下一轮对话即生效。' })
-          await load()
+          // Reload first, then report the save: `load()` clears the status line,
+          // so setting the confirmation before it would erase it immediately.
+          const reloaded = await load()
+          if (reloaded) {
+            setStatus({ kind: 'ok', text: '已保存。配置变更会重启本插件，下一轮对话即生效。' })
+          }
         } catch (error) {
           setStatus({ kind: 'error', text: `保存失败：${error.message}` })
         } finally {

@@ -25,22 +25,37 @@ function mountHost(options = {}) {
   const registered = []
   const streamed = []
   const saved = []
+  const routes = []
+  const writes = []
+  const disposed = []
+  const effectCleanups = []
+  const probeSignals = []
   const bytes = options.readBytes ?? PNG
   const chunks = options.chunks ?? [
     { type: 'reasoning-delta', text: 'thinking' },
     { type: 'text-delta', text: 'a screenshot of a settings page' },
     { type: 'finish', reason: { kind: 'stop' } },
   ]
-  const routeInfo = {
+  const routeInfo = options.routeInfo ?? {
     'glm/GLM-5.3': { inputModalities: ['text'] },
     'litellm/Qwen3.8-27B': { inputModalities: ['text', 'image'] },
   }
+  const entry = { id: 'read-image-plus', options: { id: 'read-image-plus' } }
   const services = {
     llm: {
-      resolveModelInfo(provider, model) {
+      resolveModelInfo(provider, model, signal) {
+        probeSignals.push(signal)
         const info = routeInfo[`${provider}/${model}`]
-        if (info === undefined) throw new Error(`unknown route ${provider}/${model}`)
+        if (info === undefined || options.probeThrows === true) {
+          throw new Error(`unknown route ${provider}/${model}`)
+        }
         return info
+      },
+      listProviders() {
+        return [{ id: 'litellm', name: 'LiteLLM' }]
+      },
+      listModels() {
+        return [{ id: 'Qwen3.8-27B', name: 'Qwen 3.8', inputModalities: ['text', 'image'] }]
       },
       async *stream(request) {
         streamed.push(request)
@@ -80,25 +95,77 @@ function mountHost(options = {}) {
         return [{ id: 'agent-1', ctx: agentContext }]
       },
     },
+    connection: {
+      fetch: {
+        register(route) {
+          routes.push(route)
+          return async () => {}
+        },
+      },
+    },
+    configEditor: {
+      entries() {
+        return [entry]
+      },
+      configuration() {
+        return [{ entry, inherited: options.storedConfig ?? {}, override: {} }]
+      },
+      async edit(target, update) {
+        writes.push({ target, value: update({ ...(options.storedConfig ?? {}) }) })
+      },
+    },
+    ...options.services,
   }
   const agentContext = {
     tools: {
       register(definition) {
         registered.push(definition)
-        return () => {}
+        return () => {
+          disposed.push(definition)
+        }
       },
     },
   }
+  /** Mirror the Cordis effect contract: run now, collect the disposer, hand back an idempotent one. */
+  const runEffect = (execute) => {
+    const disposables = [execute()].filter(value => typeof value === 'function')
+    effectCleanups.push(disposables)
+    let spent = false
+    return () => {
+      if (spent) return
+      spent = true
+      for (const dispose of disposables.reverse()) dispose()
+    }
+  }
+  const listeners = []
   const pluginContext = {
     get: name => services[name],
-    on: () => {},
-    effect: () => {},
-    inject: () => {},
+    on(event, listener) {
+      listeners.push({ event, listener })
+    },
+    effect: execute => runEffect(execute),
+    inject(dependencies, callback) {
+      if (dependencies.some(name => services[name] === undefined)) return
+      callback({ get: name => services[name], effect: execute => runEffect(execute), on: () => {} })
+    },
     logger: { info: () => {}, warn: () => {} },
   }
   apply(pluginContext, options.config ?? {})
-  assert.equal(registered.length, 1, 'the plugin must shadow read_image in one agent scope')
-  return { definition: registered[0], streamed, saved }
+  if (options.noAgents !== true) {
+    assert.equal(registered.length, 1, 'the plugin must shadow read_image in one agent scope')
+  }
+  return {
+    definition: registered[0],
+    streamed,
+    saved,
+    routes,
+    writes,
+    disposed,
+    probeSignals,
+    emit(event, payload) {
+      for (const item of listeners) if (item.event === event) item.listener(payload)
+    },
+  }
 }
 
 /** A tool execution pinned to one calling route. */
@@ -269,5 +336,146 @@ test('a session whose requestHeader throws degrades to the unknown route instead
   )
   assert.equal(answered.mode, 'vqa')
   assert.deepEqual(answered.answeredBy, { provider: 'litellm', model: 'Qwen3.8-27B' })
+})
+
+test('the settings route registers on the authenticated connection channel, not a raw web route', async () => {
+  const host = mountHost({ config: {} })
+  assert.equal(host.routes.length, 1)
+  const route = host.routes[0]
+  assert.equal(route.path, '/api/read-image-plus/config')
+  assert.deepEqual(route.methods, ['GET', 'POST'])
+  assert.equal(route.requestBody, 'buffered')
+  assert.equal(typeof route.fetch, 'function')
+})
+
+test('the settings route reads the stored row and the live provider routes', async () => {
+  const host = mountHost({ config: {}, storedConfig: { maxImages: 3 } })
+  const response = await host.routes[0].fetch(new Request('http://127.0.0.1/api/read-image-plus/config'))
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.ok, true)
+  assert.equal(body.value.maxImages, 3)
+  assert.deepEqual(body.routes, [
+    {
+      id: 'litellm',
+      name: 'LiteLLM',
+      models: [{ id: 'Qwen3.8-27B', name: 'Qwen 3.8', image: true }],
+    },
+  ])
+})
+
+test('the settings route writes numbers and rejects values the schema would refuse', async () => {
+  const host = mountHost({ config: {} })
+  const post = payload => host.routes[0].fetch(new Request('http://127.0.0.1/api/read-image-plus/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  }))
+
+  let response = await post({ maxImages: '4', vqaProvider: 'litellm', vqaModel: 'Qwen3.8-27B' })
+  assert.equal(response.status, 200)
+  assert.deepEqual(host.writes.at(-1).value, {
+    maxImages: 4,
+    vqaProvider: 'litellm',
+    vqaModel: 'Qwen3.8-27B',
+  })
+
+  response = await post({ maxImages: 100_000 })
+  assert.equal(response.status, 400)
+  assert.match((await response.json()).error, /maxImages 需要 1 到 64 之间的整数/u)
+
+  response = await post({ vqaMaxTokens: 2.5 })
+  assert.equal(response.status, 400)
+
+  response = await post({ vqaProvider: 'litellm' })
+  assert.equal(response.status, 400)
+  assert.match((await response.json()).error, /同时填写或同时留空/u)
+
+  response = await post({ maxImages: '' })
+  assert.equal(response.status, 200)
+  assert.equal('maxImages' in host.writes.at(-1).value, false, 'an empty field clears the override')
+})
+
+test('the settings route answers 405 for unsupported methods and 400 for a broken body', async () => {
+  const host = mountHost({ config: {} })
+  const put = await host.routes[0].fetch(new Request('http://127.0.0.1/api/read-image-plus/config', { method: 'PUT' }))
+  assert.equal(put.status, 405)
+  const broken = await host.routes[0].fetch(new Request('http://127.0.0.1/api/read-image-plus/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: 'not json',
+  }))
+  assert.equal(broken.status, 400)
+  assert.match((await broken.json()).error, /不是合法的 JSON/u)
+})
+
+test('the settings route is skipped when no config editor is mounted', async () => {
+  const host = mountHost({ config: {}, services: { configEditor: undefined } })
+  assert.equal(host.routes.length, 1, 'the route itself still registers')
+  const response = await host.routes[0].fetch(new Request('http://127.0.0.1/api/read-image-plus/config'))
+  assert.equal(response.status, 503)
+  assert.equal((await response.json()).ok, false)
+})
+
+test('the image capability probe observes the call signal', async () => {
+  const host = mountHost({ config: {} })
+  const exec = execution('litellm', 'Qwen3.8-27B')
+  await host.definition.execute({ sources: ['C:/work/shot.png'] }, exec)
+  assert.equal(host.probeSignals.length, 1)
+  assert.equal(host.probeSignals[0], exec.signal)
+})
+
+test('a prompt that hits the escalation ceiling reports the ceiling, not a fake retry', async () => {
+  const host = mountHost({
+    config: { vqaProvider: 'litellm', vqaModel: 'Qwen3.8-27B', vqaMaxTokens: 8192 },
+    chunks: [
+      { type: 'reasoning-delta', text: 'thinking hard' },
+      { type: 'finish', reason: { kind: 'max-tokens' } },
+    ],
+  })
+  await assert.rejects(
+    host.definition.execute(
+      { sources: ['C:/work/shot.png'], prompt: 'what is on screen?' },
+      execution('glm', 'GLM-5.3'),
+    ),
+    (error) => {
+      assert.match(error.message, /已达自动升级上限 8192/u)
+      assert.doesNotMatch(error.message, /提升到/u)
+      return true
+    },
+  )
+  assert.equal(host.streamed.length, 1, 'no second call can raise the budget past the ceiling')
+})
+
+test('a remote read on an already-cancelled call never starts the download', async () => {
+  const host = mountHost({ config: {} })
+  const controller = new AbortController()
+  controller.abort()
+  const exec = { ...execution('litellm', 'Qwen3.8-27B'), signal: controller.signal }
+  const previous = globalThis.fetch
+  let called = false
+  globalThis.fetch = async () => {
+    called = true
+    return new Response(PNG, { headers: { 'content-type': 'image/png' } })
+  }
+  try {
+    await assert.rejects(
+      host.definition.execute({ sources: ['http://example.test/shot.png'] }, exec),
+      (error) => {
+        assert.match(error.message, /the call was cancelled/u)
+        return true
+      },
+    )
+    assert.equal(called, false)
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test('a disposed agent releases its tool shadow and effect so a resume can re-attach', async () => {
+  const host = mountHost({ config: {} })
+  // The fake host never reports its live agents here, so attach through the event.
+  host.emit('agent/disposed', { agent: { id: 'agent-1' } })
+  assert.equal(host.disposed.length, 1, 'disposing the agent must release the registered shadow')
 })
 
