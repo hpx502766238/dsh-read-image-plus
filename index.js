@@ -44,6 +44,10 @@ export const Config = z === undefined ? undefined : z.object({
     .description('prompt 模式使用的 provider；留空沿用当前模型路由'),
   vqaModel: z.string()
     .description('prompt 模式使用的 model；留空沿用当前模型路由'),
+  vqaFallbackProvider: z.string()
+    .description('主 VQA 路由不能收图时改用的备选 provider；留空表示不启用备选'),
+  vqaFallbackModel: z.string()
+    .description('备选 model，需与备选 provider 成对填写'),
   vqaMaxTokens: z.natural().min(1).max(VQA_TOKEN_CEILING).default(4096)
     .description('prompt 回答的输出预算（含模型思考消耗的 token）；推理型模型建议 4096 以上'),
   vqaSystem: z.string()
@@ -76,16 +80,21 @@ const DEFAULT_CONFIG = {
   fetchTimeoutMs: 30_000,
   vqaProvider: undefined,
   vqaModel: undefined,
+  vqaFallbackProvider: undefined,
+  vqaFallbackModel: undefined,
   vqaMaxTokens: 4096,
   vqaSystem: 'You answer questions about the provided image or images. '
     + 'Base the answer only on what is visible in them, and be concise.',
 }
 
+/** Config keys naming one model route; each provider/model pair is set together. */
+const ROUTE_CONFIG_KEYS = ['vqaProvider', 'vqaModel', 'vqaFallbackProvider', 'vqaFallbackModel']
+
 /** Resolve the row config, rejecting values that would silently misbehave. */
 export function resolveConfig(raw) {
   const config = { ...DEFAULT_CONFIG, ...(raw !== null && typeof raw === 'object' ? raw : {}) }
   // A Settings form can submit an empty string for an optional route field.
-  for (const key of ['vqaProvider', 'vqaModel']) {
+  for (const key of ROUTE_CONFIG_KEYS) {
     if (typeof config[key] === 'string' && config[key].trim().length === 0) config[key] = undefined
   }
   for (const key of ['maxImages', 'maxUrlBytes', 'fetchTimeoutMs', 'vqaMaxTokens']) {
@@ -94,13 +103,18 @@ export function resolveConfig(raw) {
       throw new Error(`read-image-plus: config.${key} must be a positive integer`)
     }
   }
-  for (const key of ['vqaProvider', 'vqaModel', 'vqaSystem']) {
+  for (const key of [...ROUTE_CONFIG_KEYS, 'vqaSystem']) {
     if (config[key] !== undefined && (typeof config[key] !== 'string' || config[key].trim().length === 0)) {
       throw new Error(`read-image-plus: config.${key} must be a non-empty string when present`)
     }
   }
   if ((config.vqaProvider === undefined) !== (config.vqaModel === undefined)) {
     throw new Error('read-image-plus: config.vqaProvider and config.vqaModel must be set together')
+  }
+  if ((config.vqaFallbackProvider === undefined) !== (config.vqaFallbackModel === undefined)) {
+    throw new Error(
+      'read-image-plus: config.vqaFallbackProvider and config.vqaFallbackModel must be set together',
+    )
   }
   return config
 }
@@ -197,9 +211,14 @@ ${image.mediaType} image, ${image.width}x${image.height} px, ${image.bytes} byte
 /** Model-facing text for the prompt mode: sources only, no image block. */
 function formatAnswer(value) {
   const list = value.images.map(image => `- ${image.source}`).join('\n')
+  // The fallback route answered instead of the session model: say so, otherwise
+  // the reply reads as if the calling model had looked at the image itself.
+  const via = value.fallbackUsed === true && value.answeredBy !== undefined
+    ? `\n<answeredBy>${value.answeredBy.provider}/${value.answeredBy.model} (fallback route)</answeredBy>`
+    : ''
   return `<sources>
 ${list}
-</sources>
+</sources>${via}
 <answer>
 ${value.answer}
 </answer>`
@@ -268,12 +287,33 @@ export function selectReadMode(decision) {
 function describeUnavailableRoute(callingRoute) {
   if (callingRoute === undefined) {
     return 'cannot read images: the current model route could not be resolved. '
-      + 'Configure config.vqaProvider/config.vqaModel so a vision model can read them'
+      + 'Configure config.vqaProvider/config.vqaModel (or config.vqaFallbackProvider/'
+      + 'config.vqaFallbackModel) so a vision model can read them'
   }
   return `cannot read images: model "${callingRoute.model}" does not declare image input, `
     + 'and no VQA route is configured. Switch the session to an image-capable model, or set '
     + 'config.vqaProvider/config.vqaModel (插件 → 已安装 → 增强读图 → 配置) '
-    + 'so a vision model reads the images and only the text answer enters the conversation'
+    + 'so a vision model reads the images and only the text answer enters the conversation. '
+    + 'config.vqaFallbackProvider/config.vqaFallbackModel is the one-time alternative: '
+    + 'with a fallback set, a text-only session model hands prompt reads to it automatically'
+}
+
+/**
+ * Whether the optional fallback route answers instead of the preferred one.
+ *
+ * Only one situation asks for a fallback: the preferred route is the calling
+ * route (nothing configured) and the model directory says it cannot receive
+ * images. A route the user configured on purpose stays trusted — the directory
+ * may lag behind what a provider really serves — so a configured preferred
+ * route is never replaced here, and a call that fails at runtime reports its
+ * own error instead of hiding it behind a second attempt.
+ * @param decision - preferred route facts.
+ * @returns `true` when the fallback should answer this call.
+ */
+export function shouldUseFallback(decision) {
+  if (decision?.hasFallback !== true) return false
+  if (decision?.configuredPreferred === true) return false
+  return decision?.preferredCapability === 'no'
 }
 
 /**
@@ -592,8 +632,9 @@ function buildDefinition(ctx, config) {
     description: 'Read one or more images and return them to the conversation, '
       + 'or answer a prompt about them without attaching the images. '
       + 'The calling model must accept image input to see attached images; when it does not, '
-      + 'pass a prompt so the configured VQA route answers in a separate vision call and only '
-      + 'that text answer enters the conversation. '
+      + 'pass a prompt so a vision route answers in a separate call and only that text answer '
+      + 'enters the conversation: your own route when it can take images, otherwise the '
+      + 'configured fallback route. '
       + 'Each source is a local path or an http(s) URL. Large images are downscaled automatically; '
       + 'do not install image libraries or create thumbnails to inspect an image.',
     parameters: {
@@ -650,6 +691,7 @@ function buildDefinition(ctx, config) {
           answer: { type: 'string' },
           prompt: { type: 'string' },
           mode: { type: 'string', enum: ['attach', 'vqa'] },
+          fallbackUsed: { type: 'boolean' },
           answeredBy: {
             type: 'object',
             additionalProperties: false,
@@ -699,34 +741,75 @@ function buildDefinition(ctx, config) {
 
       const callingRoute = resolveCallingRoute(exec)
       const configuredVqa = config.vqaProvider !== undefined && config.vqaModel !== undefined
-      const vqaRoute = configuredVqa
+      const configuredFallback = config.vqaFallbackProvider !== undefined
+        && config.vqaFallbackModel !== undefined
+      const preferredRoute = configuredVqa
         ? { provider: config.vqaProvider, model: config.vqaModel }
         : callingRoute
+      const fallbackRoute = configuredFallback
+        ? { provider: config.vqaFallbackProvider, model: config.vqaFallbackModel }
+        : undefined
       const callingCapability = await probeImageCapability(ctx, callingRoute, exec.signal)
+      // Would a prompt read hand the work to the fallback? Both the retry
+      // advice and the actual call must agree on that answer.
+      const preferFallback = shouldUseFallback({
+        hasFallback: fallbackRoute !== undefined,
+        configuredPreferred: configuredVqa,
+        preferredCapability: callingCapability,
+      })
       const decision = selectReadMode({
         prompt: requestedPrompt,
         callingCapability,
-        hasVqaRoute: configuredVqa,
+        // Either pair can answer a prompt, so a text-only calling model must
+        // still ask for one rather than silently attaching image blocks.
+        hasVqaRoute: configuredVqa || configuredFallback,
       })
       if (decision.mode === null) throw new Error(describeUnavailableRoute(callingRoute))
-      if (decision.mode === 'retry') throw new Error(describePromptRetry(callingRoute, vqaRoute))
+      if (decision.mode === 'retry') {
+        throw new Error(describePromptRetry(
+          callingRoute,
+          preferFallback ? fallbackRoute : (preferredRoute ?? fallbackRoute),
+        ))
+      }
 
       const usesVqa = decision.mode === 'vqa'
-      if (usesVqa && vqaRoute === undefined) throw new Error(describeUnavailableRoute(callingRoute))
+      if (usesVqa && preferredRoute === undefined && fallbackRoute === undefined) {
+        throw new Error(describeUnavailableRoute(callingRoute))
+      }
       // A configured route is trusted: the model directory can lag behind what a
       // provider really serves (hand-typed ids, custom gateways), so a missing
       // declaration must not block a route the user chose explicitly. The
-      // calling route used implicitly still has to prove it accepts images.
-      const sameRoute = vqaRoute !== undefined && callingRoute !== undefined
-        && vqaRoute.provider === callingRoute.provider && vqaRoute.model === callingRoute.model
-      const answerCapability = usesVqa
-        ? (sameRoute ? callingCapability : await probeImageCapability(ctx, vqaRoute, exec.signal))
-        : undefined
-      if (decision.mode === 'vqa' && !configuredVqa && answerCapability === 'no') {
+      // calling route used implicitly still has to prove it accepts images —
+      // and that is the single case where the optional fallback takes over.
+      const sameRoute = preferredRoute !== undefined && callingRoute !== undefined
+        && preferredRoute.provider === callingRoute.provider
+        && preferredRoute.model === callingRoute.model
+      let vqaRoute = preferredRoute
+      // Probing costs one provider lookup, so attaching never pays for it.
+      let answerCapability
+      if (usesVqa) {
+        if (preferredRoute === undefined) {
+          answerCapability = 'unknown'
+        } else if (sameRoute) {
+          answerCapability = callingCapability
+        } else {
+          answerCapability = await probeImageCapability(ctx, preferredRoute, exec.signal)
+        }
+      }
+      let fallbackUsed = false
+      const useFallback = usesVqa && preferFallback
+      if (useFallback || (usesVqa && vqaRoute === undefined && fallbackRoute !== undefined)) {
+        fallbackUsed = true
+        vqaRoute = fallbackRoute
+        answerCapability = await probeImageCapability(ctx, fallbackRoute, exec.signal)
+      }
+      if (usesVqa && vqaRoute === undefined) throw new Error(describeUnavailableRoute(callingRoute))
+      if (decision.mode === 'vqa' && !configuredVqa && !fallbackUsed && answerCapability === 'no') {
         throw new Error(
           `cannot read "${trimmed.join(', ')}" as an image: model "${vqaRoute.model}" does not declare `
-          + 'image input; switch to an image-capable model or configure '
-          + 'config.vqaProvider/config.vqaModel',
+          + 'image input; switch to an image-capable model, or configure '
+          + 'config.vqaProvider/config.vqaModel (or the optional '
+          + 'config.vqaFallbackProvider/config.vqaFallbackModel)',
         )
       }
 
@@ -762,6 +845,7 @@ function buildDefinition(ctx, config) {
         prompt: requestedPrompt,
         mode: 'vqa',
         answeredBy: { provider: vqaRoute.provider, model: vqaRoute.model },
+        fallbackUsed,
       }
     },
     presentCall(args) {
@@ -811,6 +895,8 @@ const CONFIG_FORM_KEYS = [
   'fetchTimeoutMs',
   'vqaProvider',
   'vqaModel',
+  'vqaFallbackProvider',
+  'vqaFallbackModel',
   'vqaMaxTokens',
   'vqaSystem',
 ]
@@ -980,10 +1066,13 @@ async function serveConfigRequest(editorScope, llmScope, request) {
         next[key] = text
       }
       if (invalid.length > 0) throw new Error(invalid.join('；'))
-      // The route fields are validated as a pair: a provider without a model
+      // The route fields are validated as pairs: a provider without a model
       // would fail the plugin's own config validation on the next load.
       if (Boolean(next.vqaProvider) !== Boolean(next.vqaModel)) {
         throw new Error('VQA provider 与 VQA model 需要同时填写或同时留空')
+      }
+      if (Boolean(next.vqaFallbackProvider) !== Boolean(next.vqaFallbackModel)) {
+        throw new Error('备选 provider 与备选 model 需要同时填写或同时留空')
       }
       return next
     })

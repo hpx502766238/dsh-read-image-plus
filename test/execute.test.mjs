@@ -10,7 +10,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { apply } from '../index.js'
+import { apply, resolveConfig, shouldUseFallback } from '../index.js'
 
 /** Bytes of a 1x1 PNG; the plugin only needs a supported signature. */
 const PNG = new Uint8Array([
@@ -256,7 +256,104 @@ test('a prompt still answers through the calling route when no VQA route is conf
     execution('litellm', 'Qwen3.8-27B'),
   )
   assert.equal(value.mode, 'vqa')
+  assert.equal(value.fallbackUsed, false)
   assert.deepEqual(value.answeredBy, { provider: 'litellm', model: 'Qwen3.8-27B' })
+})
+
+test('a prompt in a text-only session is answered by the configured fallback route', async () => {
+  const host = mountHost({ config: { vqaFallbackProvider: 'litellm', vqaFallbackModel: 'Qwen3.8-27B' } })
+  const value = await host.definition.execute(
+    { sources: ['C:/work/shot.png'], prompt: 'what is on screen?' },
+    execution('glm', 'GLM-5.3'),
+  )
+  assert.equal(value.mode, 'vqa')
+  assert.equal(value.fallbackUsed, true)
+  assert.deepEqual(value.answeredBy, { provider: 'litellm', model: 'Qwen3.8-27B' })
+  assert.equal(host.streamed.length, 1, 'exactly one model call answers the prompt')
+  assert.equal(host.streamed[0].provider, 'litellm')
+  assert.equal(host.streamed[0].model, 'Qwen3.8-27B')
+
+  // The calling model never saw the image, so the rendered result names the
+  // route that actually looked at it.
+  const rendered = host.definition.output.render({ sources: ['C:/work/shot.png'] }, value)
+  assert.match(rendered[0].text, /<answeredBy>litellm\/Qwen3\.8-27B \(fallback route\)<\/answeredBy>/u)
+  assert.match(rendered[0].text, /a screenshot of a settings page/u)
+})
+
+test('the fallback route never answers a prompt-less call by itself', async () => {
+  const host = mountHost({ config: { vqaFallbackProvider: 'litellm', vqaFallbackModel: 'Qwen3.8-27B' } })
+  await assert.rejects(
+    host.definition.execute({ sources: ['C:/work/shot.png'] }, execution('glm', 'GLM-5.3')),
+    (error) => {
+      assert.match(error.message, /without a prompt/u)
+      assert.match(error.message, /GLM-5\.3/u)
+      assert.match(error.message, /litellm\/Qwen3\.8-27B/u)
+      assert.match(error.message, /Call read_image again with the same sources plus a "prompt"/u)
+      return true
+    },
+  )
+  assert.equal(host.streamed.length, 0, 'a fallback does not turn a silent attach into a model call')
+  assert.equal(host.saved.length, 0)
+})
+
+test('an explicitly configured VQA route is trusted instead of being replaced by the fallback', async () => {
+  const host = mountHost({
+    config: {
+      vqaProvider: 'litellm',
+      vqaModel: 'text-only-model',
+      vqaFallbackProvider: 'litellm',
+      vqaFallbackModel: 'Qwen3.8-27B',
+    },
+    routeInfo: {
+      'glm/GLM-5.3': { inputModalities: ['text'] },
+      'litellm/text-only-model': { inputModalities: ['text'] },
+    },
+  })
+  const value = await host.definition.execute(
+    { sources: ['C:/work/shot.png'], prompt: 'what is on screen?' },
+    execution('glm', 'GLM-5.3'),
+  )
+  assert.equal(value.fallbackUsed, false, 'the directory must not overrule an explicit choice')
+  assert.deepEqual(value.answeredBy, { provider: 'litellm', model: 'text-only-model' })
+})
+
+test('the fallback answers when the calling route cannot be resolved at all', async () => {
+  const host = mountHost({ config: { vqaFallbackProvider: 'litellm', vqaFallbackModel: 'Qwen3.8-27B' } })
+  const exec = {
+    signal: new AbortController().signal,
+    agent: { id: 'agent-2', options: {}, session: { requestHeader: () => ({}) } },
+  }
+  const value = await host.definition.execute(
+    { sources: ['C:/work/shot.png'], prompt: 'what is on screen?' },
+    exec,
+  )
+  assert.equal(value.mode, 'vqa')
+  assert.equal(value.fallbackUsed, true)
+  assert.deepEqual(value.answeredBy, { provider: 'litellm', model: 'Qwen3.8-27B' })
+})
+
+test('the fallback pair is validated as a pair and may be cleared with empty strings', () => {
+  assert.throws(
+    () => resolveConfig({ vqaFallbackProvider: 'litellm' }),
+    /vqaFallbackProvider and config\.vqaFallbackModel must be set together/u,
+  )
+  assert.throws(
+    () => resolveConfig({ vqaFallbackModel: 'Qwen3.8-27B' }),
+    /must be set together/u,
+  )
+  assert.equal(resolveConfig({ vqaFallbackProvider: '  ', vqaFallbackModel: '' }).vqaFallbackProvider, undefined)
+  assert.equal(
+    resolveConfig({ vqaFallbackProvider: 'litellm', vqaFallbackModel: 'Qwen3.8-27B' }).vqaFallbackModel,
+    'Qwen3.8-27B',
+  )
+})
+
+test('only a text-only implicit route hands the prompt to the fallback', () => {
+  assert.equal(shouldUseFallback({ hasFallback: true, configuredPreferred: false, preferredCapability: 'no' }), true)
+  assert.equal(shouldUseFallback({ hasFallback: false, configuredPreferred: false, preferredCapability: 'no' }), false)
+  assert.equal(shouldUseFallback({ hasFallback: true, configuredPreferred: true, preferredCapability: 'no' }), false)
+  assert.equal(shouldUseFallback({ hasFallback: true, configuredPreferred: false, preferredCapability: 'unknown' }), false)
+  assert.equal(shouldUseFallback({ hasFallback: true, configuredPreferred: false, preferredCapability: 'yes' }), false)
 })
 
 test('the file signature wins over a wrong extension', async () => {
@@ -437,6 +534,30 @@ test('the settings route writes numbers and rejects values the schema would refu
   response = await post({ maxImages: '' })
   assert.equal(response.status, 200)
   assert.equal('maxImages' in host.writes.at(-1).value, false, 'an empty field clears the override')
+})
+
+test('the settings route stores, pairs, and clears the optional fallback route', async () => {
+  const host = mountHost({ config: {} })
+  const post = payload => host.routes[0].fetch(new Request('http://127.0.0.1/api/read-image-plus/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  }))
+
+  let response = await post({ vqaFallbackProvider: 'litellm', vqaFallbackModel: 'Qwen3.8-27B' })
+  assert.equal(response.status, 200)
+  assert.deepEqual(host.writes.at(-1).value, {
+    vqaFallbackProvider: 'litellm',
+    vqaFallbackModel: 'Qwen3.8-27B',
+  })
+
+  response = await post({ vqaFallbackProvider: 'litellm' })
+  assert.equal(response.status, 400)
+  assert.match((await response.json()).error, /备选 provider 与备选 model/u)
+
+  response = await post({ vqaFallbackProvider: null, vqaFallbackModel: null })
+  assert.equal(response.status, 200)
+  assert.equal('vqaFallbackProvider' in host.writes.at(-1).value, false, 'clearing removes both keys')
 })
 
 test('the settings route answers 405 for unsupported methods and 400 for a broken body', async () => {

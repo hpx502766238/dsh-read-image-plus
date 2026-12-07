@@ -164,7 +164,7 @@ window.__ModuleLoader__.load({
         const current = value === undefined ? undefined : value[field.key]
         draft[field.key] = current === undefined || current === null ? '' : String(current)
       }
-      for (const key of ['vqaProvider', 'vqaModel']) {
+      for (const key of ['vqaProvider', 'vqaModel', 'vqaFallbackProvider', 'vqaFallbackModel']) {
         const current = value === undefined ? undefined : value[key]
         draft[key] = current === undefined || current === null ? '' : String(current)
       }
@@ -190,16 +190,29 @@ window.__ModuleLoader__.load({
         }
         payload[field.key] = raw
       }
-      const provider = typeof draft.vqaProvider === 'string' ? draft.vqaProvider.trim() : ''
-      const model = typeof draft.vqaModel === 'string' ? draft.vqaModel.trim() : ''
-      if (provider === '' && model !== '') {
-        throw new Error('已选择 VQA model 但没有 provider，请先选 provider 或把 model 一并清空')
+      for (const pair of [
+        {
+          label: 'VQA',
+          providerKey: 'vqaProvider',
+          modelKey: 'vqaModel',
+          missingProvider: '已选择 VQA model 但没有 provider，请先选 provider 或把 model 一并清空',
+          missingModel: '已选择 VQA provider，请再选一个 model（宿主校验要求两者同时存在）',
+        },
+        {
+          label: '备选',
+          providerKey: 'vqaFallbackProvider',
+          modelKey: 'vqaFallbackModel',
+          missingProvider: '已选择备选 model 但没有备选 provider，请先选 provider 或把 model 一并清空',
+          missingModel: '已选择备选 provider，请再选一个备选 model（宿主校验要求两者同时存在）',
+        },
+      ]) {
+        const provider = typeof draft[pair.providerKey] === 'string' ? draft[pair.providerKey].trim() : ''
+        const model = typeof draft[pair.modelKey] === 'string' ? draft[pair.modelKey].trim() : ''
+        if (provider === '' && model !== '') throw new Error(pair.missingProvider)
+        if (provider !== '' && model === '') throw new Error(pair.missingModel)
+        payload[pair.providerKey] = provider === '' ? null : provider
+        payload[pair.modelKey] = provider === '' ? null : model
       }
-      if (provider !== '' && model === '') {
-        throw new Error('已选择 VQA provider，请再选一个 model（宿主校验要求两者同时存在）')
-      }
-      payload.vqaProvider = provider === '' ? null : provider
-      payload.vqaModel = provider === '' ? null : model
       return payload
     }
 
@@ -225,10 +238,21 @@ window.__ModuleLoader__.load({
         h('div', { style: styles.hint }, field.hint))
     }
 
-    /** Provider and model pickers, fed by the Host's live `llm` directory. */
-    function RouteFields({ routes, draft, change, disabled }) {
-      const provider = draft.vqaProvider ?? ''
-      const model = draft.vqaModel ?? ''
+    /**
+     * Provider and model pickers for one route pair, fed by the Host's live
+     * `llm` directory. The primary pair answers prompts; the fallback pair only
+     * takes over when the session model cannot receive images.
+     */
+    function RouteFields({ routes, draft, change, disabled, kind }) {
+      const fallback = kind === 'fallback'
+      const providerKey = fallback ? 'vqaFallbackProvider' : 'vqaProvider'
+      const modelKey = fallback ? 'vqaFallbackModel' : 'vqaModel'
+      const providerLabel = fallback ? '备选 provider（可选）' : 'VQA provider'
+      const modelLabel = fallback ? '备选 model（可选）' : 'VQA model'
+      const emptyProvider = fallback ? '（不启用备选）' : '（沿用当前模型路由）'
+      const emptyModel = fallback ? '（不启用备选）' : '（沿用当前模型路由）'
+      const provider = draft[providerKey] ?? ''
+      const model = draft[modelKey] ?? ''
 
       // Only models that declare image input can serve a VQA call, so both
       // pickers are restricted to them. A route that offers none stays visible
@@ -250,34 +274,35 @@ window.__ModuleLoader__.load({
       if (routes.length === 0) {
         return h(React.Fragment, null,
           h('div', { style: styles.row },
-            h('label', { style: styles.label, htmlFor: 'read-image-plus-vqaProvider' }, 'VQA provider'),
+            h('label', { style: styles.label, htmlFor: `read-image-plus-${providerKey}` }, providerLabel),
             h('input', {
-              id: 'read-image-plus-vqaProvider',
+              id: `read-image-plus-${providerKey}`,
               style: styles.control,
               type: 'text',
               spellCheck: false,
               value: provider,
-              onChange: event => change('vqaProvider', event.target.value),
+              onChange: event => change(providerKey, event.target.value),
               disabled,
             }),
-            h('div', { style: styles.hint },
-              '宿主没有报告任何已配置的提供商，只能手填 provider id；留空沿用当前模型路由。')),
+            h('div', { style: styles.hint }, fallback
+              ? '宿主没有报告任何已配置的提供商，只能手填 provider id；留空表示不启用备选。'
+              : '宿主没有报告任何已配置的提供商，只能手填 provider id；留空沿用当前模型路由。')),
           h('div', { style: styles.row },
-            h('label', { style: styles.label, htmlFor: 'read-image-plus-vqaModel' }, 'VQA model'),
+            h('label', { style: styles.label, htmlFor: `read-image-plus-${modelKey}` }, modelLabel),
             h('input', {
-              id: 'read-image-plus-vqaModel',
+              id: `read-image-plus-${modelKey}`,
               style: styles.control,
               type: 'text',
               spellCheck: false,
               value: model,
-              onChange: event => change('vqaModel', event.target.value),
+              onChange: event => change(modelKey, event.target.value),
               disabled,
             }),
             h('div', { style: styles.hint }, '需与 provider 同时填写。')))
       }
 
       const label = route => (route.name === route.id ? route.id : `${route.name}（${route.id}）`)
-      const providerOptions = [h('option', { key: '', value: '' }, '（沿用当前模型路由）')]
+      const providerOptions = [h('option', { key: '', value: '' }, emptyProvider)]
       for (const route of capable) {
         providerOptions.push(h('option', { key: route.id, value: route.id }, label(route)))
       }
@@ -293,7 +318,7 @@ window.__ModuleLoader__.load({
 
       const modelOptions = []
       if (provider === '') {
-        modelOptions.push(h('option', { key: '', value: '' }, '（沿用当前模型路由）'))
+        modelOptions.push(h('option', { key: '', value: '' }, emptyModel))
       } else if (models.length === 0) {
         modelOptions.push(h('option', { key: '', value: '' }, '（没有可选的图片模型）'))
       } else {
@@ -308,33 +333,34 @@ window.__ModuleLoader__.load({
 
       const onProvider = (event) => {
         const next = event.target.value
-        change('vqaProvider', next)
+        change(providerKey, next)
         if (next === '') {
-          change('vqaModel', '')
+          change(modelKey, '')
           return
         }
         // Keep the pair valid: adopt the first image-capable model.
         const preferred = capable.find(route => route.id === next)?.models[0]
-        change('vqaModel', preferred === undefined ? '' : preferred.id)
+        change(modelKey, preferred === undefined ? '' : preferred.id)
       }
 
       return h(React.Fragment, null,
         h('div', { style: styles.row },
-          h('label', { style: styles.label, htmlFor: 'read-image-plus-vqaProvider' }, 'VQA provider'),
+          h('label', { style: styles.label, htmlFor: `read-image-plus-${providerKey}` }, providerLabel),
           h('select', {
-            id: 'read-image-plus-vqaProvider',
+            id: `read-image-plus-${providerKey}`,
             style: styles.control,
             value: provider,
             onChange: onProvider,
             disabled,
           }, providerOptions),
-          h('div', { style: styles.hint },
-            '只列出至少有一个「声明支持图片输入」模型的提供商；灰显项是本机已注册但不能用于读图的路由。留空则沿用调用方 Agent 的当前路由。')),
+          h('div', { style: styles.hint }, fallback
+            ? '只列出至少有一个「声明支持图片输入」模型的提供商；留空表示不启用备选。备选只在主路由（未配置 VQA 路由时即会话模型）不能收图时接管。'
+            : '只列出至少有一个「声明支持图片输入」模型的提供商；灰显项是本机已注册但不能用于读图的路由。留空则沿用调用方 Agent 的当前路由。')),
         h('div', { style: styles.row },
-          h('label', { style: styles.label, htmlFor: 'read-image-plus-vqaModel' }, 'VQA model'),
+          h('label', { style: styles.label, htmlFor: `read-image-plus-${modelKey}` }, modelLabel),
           modelNeedsText
             ? h('input', {
-              id: 'read-image-plus-vqaModel',
+              id: `read-image-plus-${modelKey}`,
               style: styles.control,
               type: 'text',
               spellCheck: false,
@@ -342,14 +368,14 @@ window.__ModuleLoader__.load({
               placeholder: providerMissing
                 ? 'provider 未在本机注册，请手填 model id'
                 : '该 provider 没有声明图片输入的模型，只能手填',
-              onChange: event => change('vqaModel', event.target.value),
+              onChange: event => change(modelKey, event.target.value),
               disabled,
             })
             : h('select', {
-              id: 'read-image-plus-vqaModel',
+              id: `read-image-plus-${modelKey}`,
               style: styles.control,
               value: model,
-              onChange: event => change('vqaModel', event.target.value),
+              onChange: event => change(modelKey, event.target.value),
               disabled: disabled || provider === '',
             }, modelOptions),
           h('div', { style: styles.hint },
@@ -426,7 +452,13 @@ window.__ModuleLoader__.load({
           change,
           disabled: saving,
         })),
-        h(RouteFields, { routes, draft, change, disabled: saving }),
+        h(RouteFields, { routes, draft, change, disabled: saving, kind: 'primary' }),
+        h('div', { style: styles.row },
+          h('div', { style: styles.label }, 'VQA 备选模型（可选）'),
+          h('div', { style: styles.hint },
+            '平常把上面的 VQA provider/model 留空即可继续用会话模型；会话模型不声明图片输入时，'
+            + 'prompt 读图会自动交给这里的备选路由，不用来回改配置。备选本身也必须是声明支持图片输入的模型。')),
+        h(RouteFields, { routes, draft, change, disabled: saving, kind: 'fallback' }),
         h('div', { style: styles.footer },
           h('button', {
             type: 'button',

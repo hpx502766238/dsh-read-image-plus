@@ -56,6 +56,14 @@ litellm/Qwen3.8-27B answers it in a separate call and only that text answer ente
 
 provider 与 model 都留空表示沿用调用方 Agent 自己的路由；两者必须成对设置。
 
+**VQA 备选模型（可选）**是第二对 provider/model，用来省掉「会话模型和视觉模型来回切」：
+
+- 平常把主 VQA provider/model 留空，会话就用你自己的模型；
+- 会话模型声明了图片输入时照常附图，**完全不碰**备选；
+- 会话模型不声明图片输入时，带 `prompt` 的读图自动改用备选路由作答（结果里会标注 `answeredBy` 是兜底路由），不带 `prompt` 仍然按上面那节提示模型重试；
+- 备选只在「主路由 = 会话模型且不能收图」或「会话路由解析不出来」时接管。手动配了主 VQA 路由就信任你的选择，不会被目录里的 `no` 悄悄换掉；
+- 备选这对也要么都填、要么都留空；留空即关闭。
+
 完整说明（替换机制、已验证行为、限制）见 [docs/DETAIL.md](docs/DETAIL.md)，它同时是本插件的详情页。
 
 ## 与 `dsh-read-image-view` 的关系
