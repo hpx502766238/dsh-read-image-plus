@@ -37,6 +37,27 @@ read_image({ sources: ["D:/shots/ui.png", "https://example.com/chart.png"] })
 read_image({ sources: ["D:/shots/a.png", "D:/shots/b.png"], prompt: "这两张图有哪些差异？" })
 ```
 
+### PTC / `run_code` 模式
+
+DSH 0.3.0-rc.2 把名为 `read_image` 的 PTC 绑定硬编码为**恰好返回一张图**，所以多图（>1）与 prompt（0 张图）都会被宿主拒绝。插件因此额外注册 `read_image_plus`，让 PTC 使用宿主已有的通用多图适配：
+
+```ts
+// 多图：result.images 在程序中是两个 Image
+const result = await tools.read_image_plus({
+  sources: ["D:/shots/a.png", "D:/shots/b.png"],
+})
+inspect(result)
+
+// prompt：直接 inspect 会显示文字答案，不附图片
+const answer = await tools.read_image_plus({
+  sources: ["D:/shots/a.png"],
+  prompt: "这张图里有什么？",
+})
+inspect(answer)
+```
+
+PTC 中原来的 `read_image` 仍可用于**单图、无 prompt**；对它传多图或 `prompt` 会在读文件前提示改调 `read_image_plus`。非 PTC 会话仍照常用 `read_image`，行为不变。
+
 ### 纯文本会话里怎么读图
 
 会话模型不接收图片（例如纯文本的 GLM 路由）而这里又配了 VQA 路由时，**不传 `prompt`** 的调用会返回一条可执行的拒绝，点名会话模型与将要作答的 VQA 路由，让模型**带上 `prompt` 重新调用**；重试后由 VQA 路由作答，只把文字答案带进上下文。插件不会替你自动回退——问什么由模型自己决定。

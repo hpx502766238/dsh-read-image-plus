@@ -3,9 +3,10 @@
  * http(s) URL) and an optional prompt that answers through one independent
  * one-shot model call instead of attaching image blocks to the session.
  *
- * The Host plugin registers a scoped `read_image` in every Agent scope so it
- * shadows the built-in tool-fs definition for that Agent only. It imports no
- * DSH package: every service access goes through `ctx.get(...)`.
+ * The Host plugin registers a scoped `read_image` plus a PTC-safe
+ * `read_image_plus` in every Agent scope, shadowing the built-in tool-fs
+ * definition for that Agent only. It imports no DSH package: every service
+ * access goes through `ctx.get(...)`.
  */
 
 import { basename, extname } from 'node:path'
@@ -58,6 +59,15 @@ export const Config = z === undefined ? undefined : z.object({
 
 /** Tool name that shadows the built-in definition. */
 const TOOL_NAME = 'read_image'
+
+/**
+ * PTC-safe spelling of the same enhanced reader.
+ *
+ * DSH 0.3.0-rc.2 hard-codes `read_image` to exactly one program Image. A
+ * different name uses the generic adapter in `program-images.ts`, which can
+ * substitute every `{ type: 'image', attachment }` entry in the declared value.
+ */
+const PTC_TOOL_NAME = 'read_image_plus'
 
 /** Extension-declared media types; the attachment store re-validates the bytes. */
 const IMAGE_EXTENSIONS = {
@@ -186,6 +196,24 @@ function imageRefFromRecord(image) {
     ...image.originalDimensions === undefined
       ? {}
       : { originalDimensions: { ...image.originalDimensions } },
+  }
+}
+
+/**
+ * Add the value references consumed by PTC's generic image adapter.
+ *
+ * Keep these off the original `read_image` value: its public shape stays
+ * unchanged, while the alias lets PTC replace every entry in `images` with a
+ * program `Image`. `output.render` still projects the same native content.
+ */
+function withProgramImageRefs(value) {
+  return {
+    ...value,
+    images: value.images.map(image => ({
+      ...image,
+      type: 'image',
+      attachment: imageRefFromRecord(image),
+    })),
   }
 }
 
@@ -322,12 +350,22 @@ export function shouldUseFallback(decision) {
  * image blocks, so it has to ask a question instead of silently getting text
  * nobody chose.
  */
-function describePromptRetry(callingRoute, vqaRoute) {
+function describePromptRetry(callingRoute, vqaRoute, toolName = TOOL_NAME) {
   const via = vqaRoute === undefined ? 'the configured VQA route' : `${vqaRoute.provider}/${vqaRoute.model}`
   return `cannot read images without a prompt: model "${callingRoute.model}" does not declare image input, `
-    + 'so image blocks would never reach you. Call read_image again with the same sources plus a "prompt" '
+    + `so image blocks would never reach you. Call ${toolName} again with the same sources plus a "prompt" `
     + `describing what you need from the image(s); ${via} answers it in a separate call and only that `
     + 'text answer enters the conversation'
+}
+
+/** Explain the PTC-only single-image restriction before doing any file I/O. */
+function describePtcRedirect(args) {
+  const prompt = typeof args?.prompt === 'string' && args.prompt.trim().length > 0
+    ? ', prompt: yourPrompt'
+    : ''
+  return `PTC's "${TOOL_NAME}" binding accepts exactly one attached image and no prompt. `
+    + `In run_code, call tools.${PTC_TOOL_NAME}({ sources: [...]${prompt} }) instead, `
+    + 'then inspect(...) that result to show its text and images'
 }
 
 /** Resolve one local path in the session's current directory. */
@@ -625,10 +663,11 @@ async function answerPrompt(ctx, exec, route, images, prompt, config) {
   return attempt.text
 }
 
-/** Build the model-facing tool definition bound to this plugin instance. */
-function buildDefinition(ctx, config) {
+/** Build one model-facing tool definition bound to this plugin instance. */
+function buildDefinition(ctx, config, toolName = TOOL_NAME) {
+  const ptcAlias = toolName === PTC_TOOL_NAME
   return {
-    name: TOOL_NAME,
+    name: toolName,
     description: 'Read one or more images and return them to the conversation, '
       + 'or answer a prompt about them without attaching the images. '
       + 'The calling model must accept image input to see attached images; when it does not, '
@@ -636,7 +675,12 @@ function buildDefinition(ctx, config) {
       + 'enters the conversation: your own route when it can take images, otherwise the '
       + 'configured fallback route. '
       + 'Each source is a local path or an http(s) URL. Large images are downscaled automatically; '
-      + 'do not install image libraries or create thumbnails to inspect an image.',
+      + 'do not install image libraries or create thumbnails to inspect an image.'
+      + (ptcAlias
+        ? ' In PTC run_code programs, use this binding for multiple images or a prompt, '
+          + 'then inspect(...) the result to show its text and images.'
+        : ' In PTC run_code programs, this name accepts only one attached image without a prompt; '
+          + `use ${PTC_TOOL_NAME} for multiple images or a prompt.`),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -667,9 +711,37 @@ function buildDefinition(ctx, config) {
             items: {
               type: 'object',
               additionalProperties: false,
-              required: ['source', 'attachmentId', 'mediaType', 'bytes', 'width', 'height'],
+              required: [
+                'source', 'attachmentId', 'mediaType', 'bytes', 'width', 'height',
+                ...ptcAlias ? ['type', 'attachment'] : [],
+              ],
               properties: {
                 source: { type: 'string' },
+                ...ptcAlias ? {
+                  type: { type: 'string', enum: ['image'] },
+                  attachment: {
+                    type: 'object',
+                    additionalProperties: false,
+                    required: ['attachmentId', 'mediaType', 'bytes', 'width', 'height'],
+                    properties: {
+                      attachmentId: { type: 'string' },
+                      mediaType: { type: 'string', enum: SUPPORTED_MEDIA_TYPES },
+                      bytes: { type: 'integer' },
+                      width: { type: 'integer' },
+                      height: { type: 'integer' },
+                      name: { type: 'string' },
+                      originalDimensions: {
+                        type: 'object',
+                        additionalProperties: false,
+                        required: ['width', 'height'],
+                        properties: {
+                          width: { type: 'integer' },
+                          height: { type: 'integer' },
+                        },
+                      },
+                    },
+                  },
+                } : {},
                 attachmentId: { type: 'string' },
                 mediaType: { type: 'string', enum: SUPPORTED_MEDIA_TYPES },
                 bytes: { type: 'integer' },
@@ -739,6 +811,13 @@ function buildDefinition(ctx, config) {
         ? args.prompt.trim()
         : undefined
 
+      // ToolExecution.parent is the Host's explicit marker for a PTC subcall.
+      // Redirect before capability probes or reads: the Host would otherwise
+      // reject the completed result with its generic exactly-one-image error.
+      if (!ptcAlias && exec.parent !== undefined && (trimmed.length > 1 || requestedPrompt !== undefined)) {
+        throw new Error(describePtcRedirect({ ...args, prompt: requestedPrompt }))
+      }
+
       const callingRoute = resolveCallingRoute(exec)
       const configuredVqa = config.vqaProvider !== undefined && config.vqaModel !== undefined
       const configuredFallback = config.vqaFallbackProvider !== undefined
@@ -766,9 +845,15 @@ function buildDefinition(ctx, config) {
       })
       if (decision.mode === null) throw new Error(describeUnavailableRoute(callingRoute))
       if (decision.mode === 'retry') {
+        if (!ptcAlias && exec.parent !== undefined) {
+          throw new Error(`cannot read images without a prompt: model "${callingRoute.model}" does not declare `
+            + `image input. In run_code, call tools.${PTC_TOOL_NAME} with the same sources plus a "prompt"; `
+            + 'the configured vision route answers it and only that text answer enters the conversation')
+        }
         throw new Error(describePromptRetry(
           callingRoute,
           preferFallback ? fallbackRoute : (preferredRoute ?? fallbackRoute),
+          toolName,
         ))
       }
 
@@ -825,7 +910,10 @@ function buildDefinition(ctx, config) {
           + `${attachments.imageLimits.maxMessageImageBytes}-byte message limit; read fewer or smaller images`,
         )
       }
-      if (!usesVqa) return { images, mode: 'attach' }
+      if (!usesVqa) {
+        const value = { images, mode: 'attach' }
+        return ptcAlias ? withProgramImageRefs(value) : value
+      }
       let answer
       try {
         answer = await answerPrompt(ctx, exec, vqaRoute, images, requestedPrompt, config)
@@ -839,7 +927,7 @@ function buildDefinition(ctx, config) {
         }
         throw error
       }
-      return {
+      const value = {
         images,
         answer,
         prompt: requestedPrompt,
@@ -847,6 +935,7 @@ function buildDefinition(ctx, config) {
         answeredBy: { provider: vqaRoute.provider, model: vqaRoute.model },
         fallbackUsed,
       }
+      return ptcAlias ? withProgramImageRefs(value) : value
     },
     presentCall(args) {
       const sources = args?.sources
@@ -869,19 +958,30 @@ function buildDefinition(ctx, config) {
  * definition for that Agent only.
  * @param ctx - plugin context used for diagnostics.
  * @param agentCtx - the Agent's scoped context.
- * @param definition - the replacement definition.
+ * @param definitions - the original shadow and its PTC-safe alias.
  * @returns the exact disposer that lifts the shadow, or undefined when the shadow failed.
  */
-function shadowInAgentScope(ctx, agentCtx, definition) {
+function shadowInAgentScope(ctx, agentCtx, definitions) {
   if (agentCtx?.tools === undefined) return undefined
+  const disposers = []
   try {
-    return agentCtx.tools.register(definition)
+    for (const definition of definitions) disposers.push(agentCtx.tools.register(definition))
   } catch (error) {
+    for (const dispose of disposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The Agent scope may already have released this registration.
+      }
+    }
     ctx.logger?.warn?.(
       `read-image-plus: cannot shadow "${TOOL_NAME}" in this Agent scope: `
       + `${error instanceof Error ? error.message : String(error)}`,
     )
     return undefined
+  }
+  return () => {
+    for (const dispose of disposers.reverse()) dispose()
   }
 }
 
@@ -1083,15 +1183,18 @@ async function serveConfigRequest(editorScope, llmScope, request) {
 }
 
 /**
- * Register `read_image` for every live Agent and every Agent created later.
- * Each shadow belongs to the Agent scope, so an effect owned by this plugin also
- * releases it: disabling the plugin restores the built-in definition.
+ * Register both readers for every live Agent and every Agent created later.
+ * Each registration belongs to the Agent scope, so an effect owned by this
+ * plugin also releases it: disabling the plugin restores the built-in definition.
  * @param ctx - the plugin context.
  * @param rawConfig - the Loader row config.
  */
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
-  const definition = buildDefinition(ctx, config)
+  const definitions = [
+    buildDefinition(ctx, config),
+    buildDefinition(ctx, config, PTC_TOOL_NAME),
+  ]
   const shadows = new Map()
   let attached = 0
 
@@ -1099,7 +1202,7 @@ export function apply(ctx, rawConfig) {
     const id = agent?.id
     if (id === undefined || agent.ctx === undefined) return
     if (shadows.has(id)) return
-    const dispose = shadowInAgentScope(ctx, agent.ctx, definition)
+    const dispose = shadowInAgentScope(ctx, agent.ctx, definitions)
     if (dispose === undefined) return
     let released = false
     const release = () => {

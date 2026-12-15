@@ -152,10 +152,11 @@ function mountHost(options = {}) {
   }
   apply(pluginContext, options.config ?? {})
   if (options.noAgents !== true) {
-    assert.equal(registered.length, 1, 'the plugin must shadow read_image in one agent scope')
+    assert.equal(registered.length, 2, 'the plugin must register the shadow and its PTC-safe alias')
   }
   return {
-    definition: registered[0],
+    definition: registered.find(item => item.name === 'read_image'),
+    ptcDefinition: registered.find(item => item.name === 'read_image_plus'),
     streamed,
     saved,
     routes,
@@ -177,6 +178,14 @@ function execution(provider, model) {
       options: { provider, model },
       session: { requestHeader: () => ({ config: { provider, model } }) },
     },
+  }
+}
+
+/** Mark an execution as a PTC nested call, as ToolExecution.parent does in the Host. */
+function ptcExecution(provider, model) {
+  return {
+    ...execution(provider, model),
+    parent: { token: Symbol('ptc-run'), host: undefined },
   }
 }
 
@@ -234,6 +243,88 @@ test('an image-capable session still attaches the images without a prompt', asyn
   const rendered = host.definition.output.render({ sources: ['C:/work/shot.png'] }, value)
   assert.equal(rendered.length, 2)
   assert.equal(rendered[1].type, 'image')
+})
+
+test('PTC redirects multi-image and prompt reads from read_image before doing any work', async () => {
+  const host = mountHost({ config: { vqaProvider: 'litellm', vqaModel: 'Qwen3.8-27B' } })
+  for (const args of [
+    { sources: ['C:/work/one.png', 'C:/work/two.png'] },
+    { sources: ['C:/work/one.png'], prompt: 'what is on screen?' },
+  ]) {
+    await assert.rejects(
+      host.definition.execute(args, ptcExecution('litellm', 'Qwen3.8-27B')),
+      (error) => {
+        assert.match(error.message, /tools\.read_image_plus/u)
+        assert.match(error.message, /inspect/u)
+        return true
+      },
+    )
+  }
+  assert.equal(host.saved.length, 0, 'the redirect must happen before reading or saving images')
+  assert.equal(host.streamed.length, 0, 'the redirect must not spend a VQA call')
+})
+
+test('the PTC alias returns a generic value reference for every image', async () => {
+  const host = mountHost({ config: {} })
+  const args = { sources: ['C:/work/one.png', 'C:/work/two.png'] }
+  const value = await host.ptcDefinition.execute(args, ptcExecution('litellm', 'Qwen3.8-27B'))
+  assert.equal(value.mode, 'attach')
+  assert.equal(value.images.length, 2)
+  const aliasRequired = host.ptcDefinition.output.schema.properties.images.items.required
+  assert.ok(aliasRequired.includes('type') && aliasRequired.includes('attachment'))
+  assert.equal(host.definition.output.schema.properties.images.items.required.includes('attachment'), false)
+
+  const content = host.ptcDefinition.output.render(args, value)
+  const finalImages = content.filter(block => block.type === 'image')
+  assert.equal(finalImages.length, 2)
+  const finalRefs = new Map(finalImages.map(block => [block.attachment.attachmentId, block.attachment]))
+  for (const image of value.images) {
+    // These are the exact fields substituteProgramImages() looks for. Every
+    // finalized image has a matching value entry, so none is deferred/lost.
+    assert.equal(image.type, 'image')
+    assert.deepEqual(image.attachment, finalRefs.get(image.attachment.attachmentId))
+  }
+
+  // The original read_image value remains backward-compatible.
+  const single = await host.definition.execute(
+    { sources: ['C:/work/single.png'] },
+    ptcExecution('litellm', 'Qwen3.8-27B'),
+  )
+  assert.equal(single.images.length, 1)
+  assert.equal(single.images[0].type, undefined)
+  assert.equal(single.images[0].attachment, undefined)
+})
+
+test('the PTC alias returns prompt answers without an image block', async () => {
+  const host = mountHost({ config: { vqaProvider: 'litellm', vqaModel: 'Qwen3.8-27B' } })
+  const value = await host.ptcDefinition.execute(
+    { sources: ['C:/work/shot.png'], prompt: 'what is on screen?' },
+    ptcExecution('glm', 'GLM-5.3'),
+  )
+  assert.equal(value.mode, 'vqa')
+  assert.equal(value.answer, 'a screenshot of a settings page')
+  assert.equal(host.streamed.length, 1)
+  const content = host.ptcDefinition.output.render({}, value)
+  assert.equal(content.length, 1)
+  assert.equal(content[0].type, 'text')
+  assert.match(content[0].text, /a screenshot of a settings page/u)
+})
+
+test('a text-only PTC session is told to retry through the alias', async () => {
+  const host = mountHost({ config: { vqaProvider: 'litellm', vqaModel: 'Qwen3.8-27B' } })
+  await assert.rejects(
+    host.definition.execute({ sources: ['C:/work/shot.png'] }, ptcExecution('glm', 'GLM-5.3')),
+    (error) => {
+      assert.match(error.message, /tools\.read_image_plus/u)
+      assert.match(error.message, /same sources plus a "prompt"/u)
+      assert.doesNotMatch(error.message, /Call read_image again/u)
+      return true
+    },
+  )
+  await assert.rejects(
+    host.ptcDefinition.execute({ sources: ['C:/work/shot.png'] }, ptcExecution('glm', 'GLM-5.3')),
+    /Call read_image_plus again with the same sources plus a "prompt"/u,
+  )
 })
 
 test('a text-only session without a VQA route gets an actionable error', async () => {
@@ -640,6 +731,5 @@ test('a disposed agent releases its tool shadow and effect so a resume can re-at
   const host = mountHost({ config: {} })
   // The fake host never reports its live agents here, so attach through the event.
   host.emit('agent/disposed', { agent: { id: 'agent-1' } })
-  assert.equal(host.disposed.length, 1, 'disposing the agent must release the registered shadow')
+  assert.equal(host.disposed.length, 2, 'disposing the agent must release both registered definitions')
 })
-
