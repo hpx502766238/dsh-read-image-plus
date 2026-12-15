@@ -67,6 +67,7 @@ npm view dsh-read-image-plus dist-tags --json
 | `0.1.5` | 已发布（GitHub Actions + provenance，run 46623628829） | 代码审计修正：图片格式改按字节签名判定、超大文件前置拒绝、`finish` 缺字段不再抛 `TypeError`、`requestHeader` 异常降级、配置写入加同源校验。首个全自动发布，`dist.attestations.provenance` 为 slsa v1 |
 | `0.1.6` | 已发布（GitHub Actions + provenance，run 46792212405） | 第二轮审计：设置路由改挂 `connection.fetch.register`，由宿主 `/api` 会话准入鉴权（原 exact 路由会绕过 `connection.admit`，同网段客户端也能改配置）；`Config` 加上下限、表单按同一上限校验；能力探测带上 `exec.signal`；已取消的调用不再发起下载；Agent 销毁时释放 per-agent effect；保存成功的提示不再被重新读取覆盖；到达提额上限时不再谎报「已提额」；`docs/DETAIL.md` 的 401 说法改为真实的会话准入 |
 | `0.1.7` | 已发布（GitHub Actions + provenance，run 47777628186） | 新增可选的备选 VQA 路由 `vqaFallbackProvider` / `vqaFallbackModel`：主 VQA 路由留空时日常仍走会话模型，会话模型不声明图片输入才自动交给备选；显式配置的主路由不被目录否掉，运行期失败也不换路；不带 `prompt` 仍提示重试并点名实际作答路由；结果带 `fallbackUsed` 并在渲染里标注 `(fallback route)`；成对校验覆盖 schema、`resolveConfig()` 与设置路由，表单加第二组只列图片模型的选择器 |
+| `0.1.8` | 已提交（staged 审核，run 49451750148） | PTC 兼容：新增 `read_image_plus`，通过宿主通用 `{ type: 'image', attachment }` 值适配支持多图与 prompt；原 `read_image` 的原生行为与返回值不变，PTC 中对原名传多图/prompt 会在读取前提示改调别名；42 条测试通过，宿主真实通用适配器副本验证两图均转换为程序 `Image`。CI 全部成功但 registry 暂时 404、`latest` 仍为 0.1.7，需 npm 网页批准后再核验 |
 
 ## 发布命令
 
