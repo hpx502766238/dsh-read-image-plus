@@ -58,6 +58,8 @@ inspect(answer)
 
 PTC 中原来的 `read_image` 仍可用于**单图、无 prompt**；对它传多图或 `prompt` 会在读文件前提示改调 `read_image_plus`。非 PTC 会话仍照常用 `read_image`，行为不变。
 
+注意：PTC 的通用适配会把 `result.images` 的每一项整体替换成程序 `Image`（`attachmentId` / `path` / `width` / `height`），所以程序里应直接 `inspect`；不要再从该项读取原始记录里的 `source`、`mediaType`、`bytes` 或 `attachment` 字段。
+
 ### 纯文本会话里怎么读图
 
 会话模型不接收图片（例如纯文本的 GLM 路由）而这里又配了 VQA 路由时，**不传 `prompt`** 的调用会返回一条可执行的拒绝，点名会话模型与将要作答的 VQA 路由，让模型**带上 `prompt` 重新调用**；重试后由 VQA 路由作答，只把文字答案带进上下文。插件不会替你自动回退——问什么由模型自己决定。
